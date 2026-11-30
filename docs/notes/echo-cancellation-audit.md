@@ -1,0 +1,338 @@
+# Echo cancellation, checked against the code
+
+> **Audit**, 2026-11-30, of `esp32p4-round-3-4c` at `0cd2ded`. Every claim the
+> docs make about echo cancellation was read against the code, and line
+> numbers below are as of that commit. Nothing was flashed for this. The P4
+> evidence is a serial capture taken during the port on 2026-11-17.
+>
+> For the history and the measurements behind the design, see
+> [echo-cancellation.md](echo-cancellation.md).
+
+## Summary
+
+**Neither board has a hardware echo canceller.** What they have is an echo
+*reference*: the ES8311's speaker output is wired back into the ES7210's MIC3
+input. The firmware reads that lane in the same frame as the two microphones
+and runs esp-sr's standalone canceller on every capture block, which is what
+lets the microphone stay open while the agent talks. The device decides only
+what to send upstream. Deepgram decides when someone has interrupted.
+
+- **The docs match the code** on every main claim. See the table below.
+- **The code does two things the docs don't explain:** a convergence gate
+  after boot, and an uplink hold while a tone plays.
+- **One gap the docs' own reasoning argues against.** If the canceller fails
+  to start, the default build keeps the microphone open during playback with
+  nothing cancelling it. Found by reading; never seen on a board.
+- **Stale text** in seven places, plus three minor ones.
+- **The P4 runs the same code.** A capture shows its reference lane is live
+  and the canceller converges. Nobody has talked over the agent on it yet.
+
+## How the device handles echo
+
+In the order `capture_task()` runs it ([audio_io.c](../../main/audio_io.c)):
+
+1. **Read all four ES7210 inputs.** `mic_selected = 0x0F` puts the part into
+   4-channel TDM ([audio_codecs.c:254](../../main/audio_codecs.c#L254)). Both
+   BSPs leave it unset, which powers only MIC1 and MIC2. The 64-bit frame is
+   read as 2 x 32-bit standard I2S, because RX and TX share BCLK and WS. The
+   lanes land as `[ref, mic, dead, mic]`
+   ([audio_codecs.h:67-71](../../main/audio_codecs.h#L67-L71)).
+2. **Split the frame.** The two microphone lanes, 1 and 3, are averaged to
+   mono, and lane 0 goes to the canceller as the reference
+   ([audio_io.c:1264-1268](../../main/audio_io.c#L1264-L1268)).
+3. **Cancel.** `aec_process()` runs in two 512-sample chunks per 1,024-sample
+   block ([audio_io.c:1304-1309](../../main/audio_io.c#L1304-L1309)). It is
+   esp-sr's standalone AEC, not the AFE: `AEC_MODE_FD_LOW_COST`, filter length
+   4, state in PSRAM, suppression from `CONFIG_AEC_NLP_LEVEL` (normal)
+   ([audio_io.c:2064-2074](../../main/audio_io.c#L2064-L2074)).
+4. **Hold the output back while the filter learns.** The convergence gate,
+   described below ([audio_io.c:1325-1337](../../main/audio_io.c#L1325-L1337)).
+5. **Half-duplex gate.** Compiled in only when the canceller is off or
+   `CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS` is on. Otherwise this spot holds a
+   volume ceiling, which never fires at its default of 100
+   ([audio_io.c:1410-1438](../../main/audio_io.c#L1410-L1438)).
+6. **Uplink VAD.** During playback a block goes upstream only if its post-AEC
+   peak reaches `CONFIG_AEC_UPLINK_VAD_PEAK`: 200 at the default 18 dB of mic
+   gain, rescaled when the gain changes. The uplink stays open for 1 s after
+   the last such block, and a block louder after cancellation than before
+   can't open it ([audio_io.c:1469-1507](../../main/audio_io.c#L1469-L1507)).
+7. **Noise suppression, level log, session gate, display tap, sink**, in that
+   order. The sink also honours the uplink hold
+   ([audio_io.c:1686-1696](../../main/audio_io.c#L1686-L1696)).
+
+When Deepgram sends `UserStartedSpeaking`, `on_user_started_speaking()` flushes
+playback ([main.c:525-534](../../main/main.c#L525-L534)). That is all of
+barge-in on the device side.
+
+Two settings keep the rest of the system from disturbing the canceller:
+
+- **The reference lane's gain** (`CONFIG_AEC_REF_GAIN_DB`, 12 dB) is set after
+  every microphone open, because `esp_codec_dev_open()` replays the
+  device-wide mic gain over all four inputs and would clip the reference
+  ([audio_io.c:2057](../../main/audio_io.c#L2057),
+  [audio_io.c:1182](../../main/audio_io.c#L1182)).
+- **The amplifier** switches off after 60 s of silence, on battery only.
+  Waking it changes the echo path faster than the canceller follows
+  (`CONFIG_AUDIO_PA_IDLE_OFF_MS`,
+  [audio_io.c:834-841](../../main/audio_io.c#L834-L841)).
+
+## The docs' claims, confirmed
+
+| The docs say | Docs | Code |
+|---|---|---|
+| Canceller on, microphone open while the agent speaks | [audio-path.md:70-77](../audio-path.md#L70-L77), [tuning.md:59-60](../tuning.md#L59-L60) | `CONFIG_AEC_ENABLE=y`, `CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS=n` ([Kconfig.projbuild:291-327](../../main/Kconfig.projbuild#L291-L327)); neither board's `sdkconfig.defaults.*` overrides them |
+| 4-channel TDM read as 2 x 32-bit, lanes `[ref, mic, dead, mic]` | [audio-path.md:26-32](../audio-path.md#L26-L32) | [audio_codecs.c:254](../../main/audio_codecs.c#L254), [audio_codecs.h:67-71](../../main/audio_codecs.h#L67-L71), [audio_io.c:1264-1268](../../main/audio_io.c#L1264-L1268) |
+| Playback left-justified into the 32-bit slot | [audio-path.md:31-32](../audio-path.md#L31-L32) | [audio_io.c:1022-1028](../../main/audio_io.c#L1022-L1028) |
+| esp-sr's standalone AEC in `FD_LOW_COST`, not the AFE | [audio-path.md:160-164](../audio-path.md#L160-L164) | [audio_io.c:2064-2074](../../main/audio_io.c#L2064-L2074) |
+| Reference gain 12 dB, set after the open | [tuning.md:64](../tuning.md#L64), [Kconfig.projbuild:472-497](../../main/Kconfig.projbuild#L472-L497) | [audio_io.c:2057](../../main/audio_io.c#L2057), [audio_io.c:1182](../../main/audio_io.c#L1182) |
+| Uplink VAD on the post-AEC peak, 200 at 18 dB, 1 s hangover | [tuning.md:61-62](../tuning.md#L61-L62) | [audio_io.c:1469-1507](../../main/audio_io.c#L1469-L1507), rescaled with the gain at [audio_io.c:2017](../../main/audio_io.c#L2017) |
+| Stage order: downmix, AEC, VAD verdict, NS, level log, session gate, tap, sink | [audio-path.md:236](../audio-path.md#L236) | [audio_io.c:1255-1696](../../main/audio_io.c#L1255-L1696), plus two gates the line leaves out (next section) |
+| Canceller off means half duplex: playback plus a 300 ms tail | [audio-path.md:79-81](../audio-path.md#L79-L81) | [audio_io.c:1410-1413](../../main/audio_io.c#L1410-L1413), [audio_io.c:97](../../main/audio_io.c#L97), and the BSP's own codecs at [audio_io.c:1952-1963](../../main/audio_io.c#L1952-L1963) |
+| The volume ceiling defaults to 100, so it never fires | [tuning.md:65](../tuning.md#L65) | [audio_io.c:1435-1438](../../main/audio_io.c#L1435-L1438) |
+| The prompt follows the duplex mode | [Kconfig.projbuild:345-347](../../main/Kconfig.projbuild#L345-L347) | [agent_prompt.c:38](../../main/agent_prompt.c#L38) picks half duplex when the gate is on *or* the canceller is off |
+| Noise suppression after the AEC and below the VAD | [audio-path.md:239-246](../audio-path.md#L239-L246) | [audio_io.c:1510-1592](../../main/audio_io.c#L1510-L1592) |
+| Amplifier idle-off at 60 s, on battery only | [Kconfig.projbuild:629-652](../../main/Kconfig.projbuild#L629-L652) | [audio_io.c:834-841](../../main/audio_io.c#L834-L841), [main.c:1233](../../main/main.c#L1233) |
+
+## What the code does that the docs don't explain
+
+### A convergence gate after boot
+
+The canceller knows nothing at boot, and the greeting is the first audio it
+hears. In three empty-room runs it leaked enough of that first burst for
+Deepgram to transcribe the agent's own greeting back as the user, twice
+([audio_io.c:228-241](../../main/audio_io.c#L228-L241)).
+
+So until the canceller has seen 16 blocks with a reference peak above 500,
+about a second of the agent actually speaking, capture during playback is
+dropped whatever the gate is set to
+([audio_io.c:1325-1337](../../main/audio_io.c#L1325-L1337)). The canceller
+still gets every block; only its output is held back. The count never resets,
+so this happens once per boot.
+
+The consequence the docs should state: **the first second or so of agent
+speech after a boot can't be interrupted by voice.** The docs name the gate
+once, in the table of where removed code lives
+([echo-cancellation.md:1020](echo-cancellation.md#L1020)).
+
+### An uplink hold for tones
+
+A pure tone is what the canceller handles worst, and its residue can clear the
+uplink VAD and read as the user barging in. So while an alarm chimes into a
+live session, and while the Echo game is up (it plays tones too), nothing goes
+upstream. The canceller and the display still see everything
+([audio_io.c:178-190](../../main/audio_io.c#L178-L190)).
+[clock.md:155](../clock.md#L155) covers the chime half.
+
+## Where the code and docs disagree
+
+### If the canceller fails to start, the microphone stays open and uncancelled
+
+`audio_io_init()` treats a failed `aec_create_from_config()`, or a chunk size
+that doesn't divide the block, as survivable. It logs
+`AEC create failed -- running WITHOUT cancellation` or `AEC unusable` and
+carries on ([audio_io.c:2075-2098](../../main/audio_io.c#L2075-L2098)), and
+`capture_task()` skips cancellation because its `aec_on` test is false. What
+nothing does is close the microphone during playback:
+
+- **The half-duplex gate isn't compiled in.** It exists only when
+  `CONFIG_AEC_ENABLE` is off or `CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS` is on
+  ([audio_io.c:1410](../../main/audio_io.c#L1410)).
+- **The convergence gate doesn't run.** It sits inside `if (aec_on)`.
+- **The uplink VAD measures the raw microphone.** The agent's echo there
+  reaches thousands of counts on the S3
+  ([audio-path.md:367](../audio-path.md#L367) records `L=7438` against
+  `out=63`) and 355 in the P4 capture below, against a threshold of 200. The
+  check for a block louder after cancellation can't catch it either: the
+  downmix is never louder than the louder lane.
+
+So the agent's own voice goes upstream whenever its echo clears 200, which on
+the S3 is most of every reply. Meanwhile the build-time prompt tells the model
+an echo canceller is present
+([full-duplex.md](../../main/prompt/full-duplex.md)). The docs say this must
+not happen: "an uncancelled open microphone during playback is the
+self-conversation, not barge-in"
+([Kconfig.projbuild:337-340](../../main/Kconfig.projbuild#L337-L340), and the
+comment at [audio_io.c:1364-1369](../../main/audio_io.c#L1364-L1369) agrees).
+
+**This is from reading the code; it has not been seen on a board.** A failure
+is unlikely: the canceller is created once, at boot, on a fresh heap, with its
+state in PSRAM.
+
+**How it opened.** `54cc3f4` wrote the fallback when the gate defaulted on, so
+a failed canceller fell back to half duplex. `16e098b` turned the gate off by
+default the same day (2026-08-30), and nothing re-checked the fallback.
+`b4fd648`, from the `aec-gate-guard` branch, handled a different case: a
+running canceller that misadapts for one block.
+
+**The fix is a few lines:** treat a canceller that isn't running as half
+duplex.
+
+```c
+#else
+        if (audio_io_playback_active() &&
+            (!aec_on || s_volume > CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME)) {
+            continue;
+        }
+#endif
+```
+
+`aec_on` is already in scope there. The prompt would still promise full
+duplex, the same mismatch the docs accept for the volume ceiling
+([Kconfig.projbuild:388-391](../../main/Kconfig.projbuild#L388-L391)).
+
+### Stale text
+
+| Where | Says | Now |
+|---|---|---|
+| [idf_component.yml:50-53](../../main/idf_component.yml#L50-L53) | the canceller is "only instantiated under CONFIG_AEC_ENABLE, which is default off" | on by default ([Kconfig.projbuild:293](../../main/Kconfig.projbuild#L293)) |
+| [Kconfig.projbuild:177](../../main/Kconfig.projbuild#L177), the greeting's help | "There is no barge-in on this board" | barge-in is the shipping default |
+| [audio-path.md:127-144](../audio-path.md#L127-L144) | the gate stays on and the AEC scaffolding was removed | 2026-08-26 history in the present tense; [lines 160-180](../audio-path.md#L160-L180) supersede it |
+| [audio-path.md:185-191](../audio-path.md#L185-L191) | "Nothing has been measured on the device" | measured from 2026-08-29 on ([lines 160-180](../audio-path.md#L160-L180)); the paragraph also sits below the conclusion it predates |
+| [echo-cancellation.md:1188-1192](echo-cancellation.md#L1188-L1192) | uplink threshold "default 400"; residual echo "runs 5-40 counts and never reaches the threshold" | 200 since the 2026-10-22 gain change; residual echo crosses 400 in loud passages, so the uplink is open for about 86% of a reply ([Kconfig.projbuild:442-450](../../main/Kconfig.projbuild#L442-L450)) |
+| [Kconfig.projbuild:416-421](../../main/Kconfig.projbuild#L416-L421), the `AEC_UPLINK_VAD` help | residual echo "is a few tens of counts and nothing is sent" | the same correction, from the next option's help |
+| [audio_io.c:1451-1455](../../main/audio_io.c#L1451-L1455) | residual echo is "a few tens of counts", so the test "separates cleanly on a plain peak" | no threshold on this signal separates echo from a voice ([audio-path.md:529-531](../audio-path.md#L529-L531)) |
+
+The last three describe the S3. The P4 capture below fits the old description:
+its residual echo stayed at 30 or under.
+
+Minor:
+
+- [CMakeLists.txt:88-89](../../main/CMakeLists.txt#L88-L89) says the prompt
+  block is picked from `CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS`.
+  [agent_prompt.c:38](../../main/agent_prompt.c#L38) also checks
+  `CONFIG_AEC_ENABLE`, correctly.
+- [Kconfig.projbuild:665-667](../../main/Kconfig.projbuild#L665-L667), the
+  `AUDIO_CAPTURE_ALWAYS` help: "the half-duplex mic gate then deafens the
+  mic". Only in a half-duplex build.
+- [Kconfig.projbuild:634](../../main/Kconfig.projbuild#L634), the
+  `AUDIO_PA_IDLE_OFF_MS` help: "The amplifier (GPIO46)". That is the S3's
+  pin. The P4's is GPIO 53, and it never idles off (below).
+
+## The P4
+
+**Nothing in the docs covers it.** [boards.md](../boards.md) lists the same
+two codecs and says nothing about echo. Every ERLE and barge-in number in the
+docs and the Kconfig help was measured on the S3, before the P4 arrived on
+2026-11-16.
+
+**It runs the S3's code unchanged.**
+[audio_codecs.c](../../main/audio_codecs.c) has no board branch: it builds the
+codecs from the P4 BSP's pin names, with the same TDM setup and lane order,
+and `sdkconfig.defaults.esp32p4` overrides no AEC option. Two things differ:
+
+- **esp-sr is 2.6.2 on the P4** (`dependencies.lock.esp32p4`) and 2.5.1 on the
+  S3 (`dependencies.lock`). The canceller's measured RAM cost and ERLE are
+  2.5.1 figures.
+- **The amplifier never switches off.** The P4 has no battery, so it always
+  counts as external power ([main.c:1207-1211](../../main/main.c#L1207-L1211)),
+  and the amplifier wake that `CONFIG_AUDIO_PA_IDLE_OFF_MS` works around can't
+  happen.
+
+### What a capture shows
+
+Taken on the P4 on 2026-11-17, during the port. The capture file wasn't kept;
+these lines come from the transcript of the session that recorded it. The
+boot line:
+
+```
+I (1634) audio_io: AEC: FD_LOW_COST, chunk=512, 2 per capture block, nlp=0, gate=OFF (full duplex)
+```
+
+One turn from a later boot that day, without the agent's sentences:
+
+```
+I (44712) dg_agent: user: Tell me a short, uh, three short sentences about an ocean.
+I (44885) audio_io: mic peak L=11 R=9 out=9 ref=2 dead=2 ns=0
+I (45017) ui: EVT beh LISTENING->SPEAKING after=4.54s
+I (46728) audio_io: AEC converged (16 blocks of reference audio)
+I (47124) audio_io: mic peak L=260 R=355 out=8 ref=1663 dead=2 ns=1 (agent speaking)
+I (47634) audio_io: mic peak L=10 R=12 out=2 ref=16 dead=2 ns=7 (agent speaking)
+I (48142) audio_io: mic peak L=10 R=9 out=1 ref=2 dead=2 ns=0 (agent speaking)
+I (48652) audio_io: mic peak L=165 R=206 out=30 ref=1149 dead=2 ns=12 (agent speaking)
+I (49162) audio_io: mic peak L=49 R=61 out=27 ref=272 dead=2 ns=46 (agent speaking)
+I (49691) audio_io: mic peak L=173 R=243 out=29 ref=848 dead=2 ns=37 (agent speaking)
+I (50198) audio_io: mic peak L=9 R=11 out=3 ref=3 dead=2 ns=0 (agent speaking)
+I (50725) audio_io: mic peak L=36 R=49 out=5 ref=122 dead=2 ns=4 (agent speaking)
+I (51011) dg_agent: agent finished speaking
+I (51232) audio_io: mic peak L=22 R=33 out=7 ref=104 dead=2 ns=4 (agent speaking)
+I (51742) audio_io: mic peak L=127 R=172 out=3 ref=899 dead=2 ns=2 (agent speaking)
+I (52265) ui: EVT beh SPEAKING->LISTENING after=7.25s
+```
+
+Telemetry from the same capture, seven turns in:
+`turns=7 updrop=0 txdrop=0 vadsup=217`.
+
+What it shows:
+
+- **The reference lane is live.** Lane 0 peaks at 1,663 while the agent speaks
+  and reads 2 in silence, so this board taps its speaker into MIC3 the way the
+  S3 does. Its schematic hasn't been checked.
+- **The lane order is the same.** Lane 2 reads 2 throughout, like the S3's
+  dead MIC4.
+- **The canceller converges.** It did so 1.7 s into the reply. On the four
+  blocks with the most reference signal, the peak ratio the docs use for ERLE
+  (`L`/`R` against `out`) comes to 17-35 dB, against the S3's 22.4 dB mean at
+  volume 70. That is four blocks at an unknown volume: a sign of life, not a
+  measurement.
+- **The uplink gate works.** Over seven turns it held back 217 blocks of
+  playback, with no uplink drops.
+- **The echo is much quieter than on the S3.** The raw echo peaked at 355,
+  where the S3 reads thousands. The volume wasn't logged, so this could be the
+  volume, the enclosure, or both. If it holds at the factory volume, residual
+  echo here (30 or less) sits far below the 200 threshold. That is the clean
+  separation the older docs describe, which October's recordings showed the S3
+  doesn't have.
+
+What it doesn't show:
+
+- **Barge-in.** No saved session records anyone talking over the agent on the
+  P4. In the serial output kept from the port and the soak tests (2026-11-17
+  to 11-20), `user started speaking` appears three times, each while the board
+  was listening.
+- **ERLE at a known volume**, or over more than one reply.
+
+## Open items
+
+Each says whether it needs a person.
+
+1. **Close the fallback gap.** Code; unattended. Check it with a bench build
+   that forces `s_aec` to `NULL`. The greeting is enough playback: with the
+   fix, no `mic peak ... (agent speaking)` lines appear during it, because the
+   level log runs after the gate.
+2. **Fix the stale text.** Docs; unattended.
+3. **Document the convergence gate** in [audio-path.md](../audio-path.md),
+   with its effect on barge-in after a boot. Docs; unattended.
+4. **Barge-in on the P4. Needs a person.** Flash the P4 and capture its
+   console (1,000,000 baud; opening the port resets the board). Ask for
+   something long, such as "Tell me a story about a lighthouse." While it
+   talks, say "Stop" or ask something else, three times across two replies. A
+   pass is `dg_agent: user started speaking` during a reply, followed by
+   `EVT beh SPEAKING->LISTENING`.
+
+   An unattended version would need a talk-over step in
+   [host/voice_demo.py](../../host/voice_demo.py). It already synthesises
+   speech and plays it through the Mac's speaker, but waits for the board to
+   go quiet first. Its own notes say lines played over the board's playback
+   tail were "lost to its echo handling"
+   ([voice_demo.py:229-233](../../host/voice_demo.py#L229-L233)), so a miss
+   from the Mac's speaker could be level rather than cancellation.
+5. **ERLE on the P4 at the factory volume.** Unattended: `host/voice_demo.py`
+   can ask the questions. Read the `mic peak` lines marked
+   `(agent speaking)`, and the volume from the boot line
+   `codecs open: ... volume N`.
+6. **The P4 schematic.** Desk work: confirm the reference tap the capture
+   implies, as the S3's netlist was read for its `AEC ADC` block.
+
+## How this was checked
+
+- **Read** at `0cd2ded`: [audio-path.md](../audio-path.md),
+  [tuning.md](../tuning.md), [echo-cancellation.md](echo-cancellation.md),
+  [boards.md](../boards.md), the Kconfig help, the prompt blocks, and the code
+  cited above.
+- **Compared** both boards' `sdkconfig.defaults*` and lock files, and the P4
+  BSP (`waveshare/esp32_p4_wifi6_touch_lcd_xc` 3.0.1). It has no echo code and
+  leaves `mic_selected` unset, as the S3's does.
+- **Attributed** the P4 capture by its serial port and `bat=-1` (the P4 has no
+  battery). The barge-in search covered all serial output kept from sessions
+  between 2026-10-20 and 2026-11-20. Every barge-in in it predates the P4.
+- **Nothing was flashed or run** for this audit.
