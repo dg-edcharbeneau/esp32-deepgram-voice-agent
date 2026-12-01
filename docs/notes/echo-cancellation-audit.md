@@ -27,6 +27,10 @@ what to send upstream. Deepgram decides when someone has interrupted.
 - **Waveshare's description of the board is accurate except for its "echo
   cancellation circuit".** The schematic shows a passive tap that feeds the
   software canceller its reference; it cancels nothing itself.
+- **xiaozhi-esp32, which also runs on this board, agrees on the lane map and
+  the frame width.** Its fix for another S3 board suggests the docs overstate
+  the duplex constraint. It also runs esp-sr's full AFE here, which this repo
+  measured as not fitting.
 - **The P4 runs the same code.** A capture shows its reference lane is live
   and the canceller converges. Nobody has talked over the agent on it yet.
 
@@ -294,6 +298,74 @@ lists an RTC on the I2C bus, and the board has none
 
 [schematic]: https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C/raw/main/hardware/schematic/ESP32-S3-Touch-AMOLED-1.75C-schematic.pdf
 
+## Compared with xiaozhi-esp32
+
+[xiaozhi-esp32][xiaozhi] is an open-source voice-assistant firmware with
+builds for this board, both the 1.75 and the 1.75C ([its board
+folder][xz-board]), and for the P4 3.4C. It was read at
+[`71add18`][xz-commit] (2026-11-29), not built or run. Three points bear on
+this audit.
+
+### It agrees on the lane map
+
+xiaozhi's codec selects all four ES7210 inputs, as this repo does, and gives
+the TDM slot order as MIC1, MIC3, MIC2, MIC4
+([box_audio_codec.cc:213-214][xz-slots]). This repo reads the 64-bit frame as
+two 32-bit words, which arrive MSB-first and are stored little-endian, so each
+pair of 16-bit slots swaps in memory: MIC3, MIC1, MIC4, MIC2. That is exactly
+the `[ref, mic, dead, mic]` that `9479446` measured
+([audio_codecs.h:54-71](../../main/audio_codecs.h#L54-L71)). Two codebases
+now agree on it.
+
+### Its newest commit uses this repo's frame-width design
+
+`71add18` fixes the M5Stack CoreS3, another ESP32-S3 board where the ES7210
+and the amplifier share BCLK and WS. Its message: "Pair four 16-bit TDM RX
+slots with two 32-bit standard I2S TX slots so playback can continue while the
+reference is captured. … Write signed speaker samples into the high 16 bits of
+a bounded PCM32 buffer." That is the 64-bit frame and the left-justified
+playback this repo already uses
+([audio_codecs.c:117-121](../../main/audio_codecs.c#L117-L121),
+[audio_io.c:1022-1028](../../main/audio_io.c#L1022-L1028)).
+
+Two consequences:
+
+- **The docs overstate the constraint.** They say the RX side "cannot be put
+  in TDM mode independently"
+  ([audio_io.c:41-45](../../main/audio_io.c#L41-L45)), and that RX and TX
+  "cannot be configured separately"
+  ([audio-path.md:26-29](../audio-path.md#L26-L29)). The CoreS3 fix keeps RX
+  in TDM mode and only widens TX to match, so on that evidence it's the frame
+  width that has to match, not the mode. This repo's approach is unaffected;
+  only the wording is wrong.
+- **xiaozhi's code for this board still has the mismatch.** The board uses
+  `BoxAudioCodec`, which pairs standard 16-bit TX with 4 x 16-bit TDM RX
+  ([box_audio_codec.cc:112-182][xz-duplex]): the combination the CoreS3 fix
+  replaced. What that does on this board would take a run to see.
+
+### It runs the full AFE on this board
+
+xiaozhi runs esp-sr's whole audio front-end here, not the standalone
+canceller: `AFE_TYPE_FD`, with `FD_LOW_COST` AEC at very aggressive
+suppression, a VAD and WakeNet, allocated with `AFE_MEMORY_ALLOC_MORE_PSRAM`
+([afe_audio_engine.cc:126-185][xz-afe]). This repo measured the AFE as not
+fitting, at about 70 kB of internal RAM (`a4fa137`,
+[audio-path.md:127-144](../audio-path.md#L127-L144)), with `MORE_PSRAM`
+already set but with `AFE_TYPE_VC`. `AFE_TYPE_FD`, "full duplex scenarios",
+is in this repo's esp-sr 2.5.1 too, and has never been measured here.
+
+That is a lead, not a contradiction: xiaozhi's display, TLS and IDF 6 budgets
+differ, and it pins esp-sr 2.4.7. It's only worth chasing for an on-device VAD
+or wake word. The standalone canceller already does the echo job for about
+14.7 kB.
+
+[xiaozhi]: https://github.com/78/xiaozhi-esp32
+[xz-commit]: https://github.com/78/xiaozhi-esp32/commit/71add1874812a780245acdae8581c1593fb6490a
+[xz-board]: https://github.com/78/xiaozhi-esp32/tree/71add1874812a780245acdae8581c1593fb6490a/main/boards/waveshare/esp32-s3-touch-amoled-1.75
+[xz-slots]: https://github.com/78/xiaozhi-esp32/blob/71add1874812a780245acdae8581c1593fb6490a/main/audio/codecs/box_audio_codec.cc#L213-L214
+[xz-duplex]: https://github.com/78/xiaozhi-esp32/blob/71add1874812a780245acdae8581c1593fb6490a/main/audio/codecs/box_audio_codec.cc#L112-L182
+[xz-afe]: https://github.com/78/xiaozhi-esp32/blob/71add1874812a780245acdae8581c1593fb6490a/main/audio/engines/afe_audio_engine.cc#L126-L185
+
 ## The P4
 
 **Nothing in the docs covers it.** [boards.md](../boards.md) lists the same
@@ -385,7 +457,8 @@ Each says whether it needs a person.
    that forces `s_aec` to `NULL`. The greeting is enough playback: with the
    fix, no `mic peak ... (agent speaking)` lines appear during it, because the
    level log runs after the gate.
-2. **Fix the stale text.** Docs; unattended.
+2. **Fix the stale text**, and reword the duplex constraint as matching frame
+   widths (see the xiaozhi section). Docs; unattended.
 3. **Document the convergence gate** in [audio-path.md](../audio-path.md),
    with its effect on barge-in after a boot. Docs; unattended.
 4. **Barge-in on the P4. Needs a person.** Flash the P4 and capture its
@@ -408,6 +481,9 @@ Each says whether it needs a person.
    `codecs open: ... volume N`.
 6. **The P4 schematic.** Desk work: look for the reference tap the capture
    implies, and compare it with the S3's block described above.
+7. **`AFE_TYPE_FD`'s internal-RAM cost on the S3**, only if an on-device VAD
+   or wake word is wanted. Bench; unattended: read `int=` and `intmax=` on the
+   TLM line with a session live.
 
 ## How this was checked
 
@@ -421,6 +497,9 @@ Each says whether it needs a person.
 - **Read** the S3 board's published schematic for the reference tap and for
   Waveshare's description, and modelled the tap's response from its part
   values.
+- **Read** xiaozhi-esp32 at `71add18`: its folder for this board,
+  `BoxAudioCodec`, `AfeAudioEngine`, and the CoreS3 fix's commit message. It
+  was not built or run.
 - **Attributed** the P4 capture by its serial port and `bat=-1` (the P4 has no
   battery). The barge-in search covered all serial output kept from sessions
   between 2026-10-20 and 2026-11-20. Every barge-in in it predates the P4.
