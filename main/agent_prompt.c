@@ -35,13 +35,17 @@ PROMPT_BLOCK(conversation_md);
 PROMPT_BLOCK(speaking_md);
 PROMPT_BLOCK(substance_md);
 PROMPT_BLOCK(substance_flux_md);
-#if CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS || !CONFIG_AEC_ENABLE
 PROMPT_BLOCK(half_duplex_md);
-#else
 PROMPT_BLOCK(full_duplex_md);
-#endif
 PROMPT_BLOCK(boundaries_md);
 PROMPT_BLOCK(session_md);
+
+/* Which sessions a block belongs in. */
+typedef enum {
+    FOR_EVERY_SESSION,
+    FOR_FULL_DUPLEX,    /* the microphone stays open while the agent speaks */
+    FOR_HALF_DUPLEX,    /* it is dropped while the agent speaks */
+} block_when_t;
 
 typedef struct {
     const char *start;
@@ -50,6 +54,7 @@ typedef struct {
      * which is what lets a gated block continue the list it belongs to rather
      * than starting a stray one-bullet section. */
     bool continues;
+    block_when_t when;
 } block_t;
 
 /*
@@ -60,37 +65,48 @@ typedef struct {
  * confidently.
  */
 static const block_t s_blocks[] = {
-    { formatting_md_start,   formatting_md_end,   false },
-    { identity_md_start,     identity_md_end,     false },
-    { conversation_md_start, conversation_md_end, false },
-    { speaking_md_start,     speaking_md_end,     false },
-    { substance_md_start,    substance_md_end,    false },
+    { formatting_md_start,   formatting_md_end,   false, FOR_EVERY_SESSION },
+    { identity_md_start,     identity_md_end,     false, FOR_EVERY_SESSION },
+    { conversation_md_start, conversation_md_end, false, FOR_EVERY_SESSION },
+    { speaking_md_start,     speaking_md_end,     false, FOR_EVERY_SESSION },
+    { substance_md_start,    substance_md_end,    false, FOR_EVERY_SESSION },
     /* Model-integrated end-of-turn detection, which is a Flux property rather
      * than server-side VAD. Continues the list of true things substance.md ends
      * with, hence the flag. */
-    { substance_flux_md_start, substance_flux_md_end, true },
+    { substance_flux_md_start, substance_flux_md_end, true, FOR_EVERY_SESSION },
     /*
-     * DUPLEX, AND IT IS BUILD-GATED BECAUSE THE BUILD ACTUALLY DIFFERS.
+     * DUPLEX, CHOSEN PER SESSION BECAUSE THE DEVICE ACTUALLY DIFFERS.
      *
      * The rule above -- a prompt that describes a build you did not make is
-     * worse than a shorter one -- is exactly why this one gate came back. The
-     * two builds give the user opposite instructions: tap to interrupt, versus
+     * worse than a shorter one -- is exactly why this one choice exists. The
+     * two modes give the user opposite instructions: tap to interrupt, versus
      * just talk. Telling a full-duplex device to offer the tap was observed on
      * hardware ("Tap the middle of the screen to stop me", said while the mic
      * was open and listening), and the model says it confidently either way.
      *
-     * Follows CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS, which is the same symbol that
-     * decides the gate in audio_io.c, so the two cannot drift apart. See
+     * Chosen at runtime from ctx->full_duplex, which dg_agent fills from
+     * audio_io_full_duplex() -- the test capture_task gates the microphone on,
+     * so the two cannot drift apart. It used to be a compile-time #if, which
+     * could not see a canceller that failed to start. See
      * docs/notes/echo-cancellation.md.
      */
-#if CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS || !CONFIG_AEC_ENABLE
-    { half_duplex_md_start,  half_duplex_md_end,  false },
-#else
-    { full_duplex_md_start,  full_duplex_md_end,  false },
-#endif
-    { boundaries_md_start,   boundaries_md_end,   false },
-    { session_md_start,      session_md_end,      false },
+    { half_duplex_md_start,  half_duplex_md_end,  false, FOR_HALF_DUPLEX },
+    { full_duplex_md_start,  full_duplex_md_end,  false, FOR_FULL_DUPLEX },
+    { boundaries_md_start,   boundaries_md_end,   false, FOR_EVERY_SESSION },
+    { session_md_start,      session_md_end,      false, FOR_EVERY_SESSION },
 };
+
+static bool block_applies(const block_t *b, bool full_duplex)
+{
+    switch (b->when) {
+    case FOR_FULL_DUPLEX:
+        return full_duplex;
+    case FOR_HALF_DUPLEX:
+        return !full_duplex;
+    default:
+        return true;
+    }
+}
 
 /* ---------------- {{placeholders}} ---------------- */
 
@@ -218,9 +234,12 @@ static size_t append_block(char *out, size_t cap, size_t len, const block_t *b)
 char *agent_prompt_build(const agent_prompt_ctx_t *ctx)
 {
     const size_t nblocks = sizeof(s_blocks) / sizeof(s_blocks[0]);
+    const bool full_duplex = (ctx != NULL) && ctx->full_duplex;
     size_t cap = EXPANSION_SLACK + 1;
     for (size_t i = 0; i < nblocks; i++) {
-        cap += block_len(&s_blocks[i]) + 2; /* + the join above it */
+        if (block_applies(&s_blocks[i], full_duplex)) {
+            cap += block_len(&s_blocks[i]) + 2; /* + the join above it */
+        }
     }
     if (ctx != NULL && ctx->notes != NULL) {
         cap += strlen(ctx->notes) + 2;
@@ -234,18 +253,24 @@ char *agent_prompt_build(const agent_prompt_ctx_t *ctx)
     out[0] = '\0';
 
     size_t len = 0;
+    size_t used = 0;
     for (size_t i = 0; i < nblocks; i++) {
+        if (!block_applies(&s_blocks[i], full_duplex)) {
+            continue;
+        }
         if (len > 0) {
             len = append(out, cap, len, "\n\n", s_blocks[i].continues ? 1 : 2);
         }
         len = append_block(out, cap, len, &s_blocks[i]);
+        used++;
     }
     if (ctx != NULL && ctx->notes != NULL) {
         len = append(out, cap, len, "\n\n", 2);
         len = append(out, cap, len, ctx->notes, strlen(ctx->notes));
     }
 
-    ESP_LOGI(TAG, "system prompt: %u bytes from %u blocks (%u allocated)",
-             (unsigned)len, (unsigned)nblocks, (unsigned)cap);
+    ESP_LOGI(TAG, "system prompt: %u bytes from %u blocks, %s duplex (%u allocated)",
+             (unsigned)len, (unsigned)used, full_duplex ? "full" : "half",
+             (unsigned)cap);
     return out;
 }

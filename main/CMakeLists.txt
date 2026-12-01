@@ -85,9 +85,9 @@ idf_component_register(
         prompt/speaking.md
         prompt/substance.md
         prompt/substance-flux.md
-        # Both duplex blocks are embedded; agent_prompt.c picks one at compile
-        # time from CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS. The unused one costs
-        # flash rodata and no RAM.
+        # Both duplex blocks are embedded; agent_prompt.c picks one per session
+        # from audio_io_full_duplex(). The unused one costs flash rodata and no
+        # RAM.
         prompt/half-duplex.md
         prompt/full-duplex.md
         prompt/boundaries.md

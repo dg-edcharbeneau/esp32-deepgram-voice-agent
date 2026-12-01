@@ -549,6 +549,27 @@ static void schedule_reload(void)
     }
 }
 
+/* The duplex the prompt in force describes: written by send_settings(), read by
+ * on_duplex_change() on whichever task changed the volume. */
+static volatile bool s_prompt_full_duplex;
+
+/*
+ * A volume change flipped audio_io_full_duplex() mid-session, which only a
+ * CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME under 100 makes possible. The microphone
+ * has already followed; the prompt has not, and UpdatePrompt only appends, so
+ * the session reopens once the agent finishes its sentence and the next
+ * Settings carries the matching duplex block. xiaozhi-esp32 does the same when
+ * its AEC mode changes: it closes the session. Runs on the LVGL or WebSocket
+ * task, and schedule_reload() is only a flag and a timer.
+ */
+static void on_duplex_change(bool full_duplex)
+{
+    if (s_ready && full_duplex != s_prompt_full_duplex) {
+        ESP_LOGI(TAG, "EVT duplex changed mid-session -> reload so the prompt matches");
+        schedule_reload();
+    }
+}
+
 /*
  * Same deferral, same hazard, same answer, and its OWN timer -- see the note on
  * s_test_backstop for what sharing one cost. The display test waits on
@@ -2092,6 +2113,9 @@ static void handle_function_call(const cJSON *root)
              * No reload: volume is a codec register, not a Settings field, so
              * it is already in effect -- the agent's confirmation is itself
              * spoken at the new level. Phrased as done, not as about to happen.
+             * The one exception, a level that crosses
+             * CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME, reaches on_duplex_change()
+             * through audio_io.
              */
             if (now == before && delta > 0) {
                 snprintf(content, sizeof(content),
@@ -2563,7 +2587,11 @@ static esp_err_t send_settings(void)
     agent_prompt_ctx_t pctx = {
         .notes = (s_history_count > 0) ? (alarm ? NOTE_RESUME NOTE_ALARM : NOTE_RESUME)
                                        : (alarm ? NOTE_ALARM + 1 : NULL), /* +1: its leading space */
+        /* The test the microphone gate uses, read now: this Settings goes out on
+         * every connect, so each session describes the device as it is. */
+        .full_duplex = audio_io_full_duplex(),
     };
+    s_prompt_full_duplex = pctx.full_duplex;
     char *prompt = agent_prompt_build(&pctx);
     if (prompt != NULL) {
         cJSON_AddStringToObject(think, "prompt", prompt);
@@ -3671,6 +3699,7 @@ esp_err_t dg_agent_init(const dg_agent_callbacks_t *callbacks)
     if (callbacks != NULL) {
         s_cb = *callbacks;
     }
+    audio_io_set_duplex_callback(on_duplex_change);
 
     s_json = malloc(JSON_REASSEMBLY_MAX);
     if (s_json == NULL) {

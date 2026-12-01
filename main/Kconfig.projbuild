@@ -342,9 +342,11 @@ menu "Deepgram Agent Device"
             Measured on this board, full duplex holds at every volume: 22.4 dB
             mean ERLE at volume 70 and 23.2 dB at 100, barge-in firing at both.
 
-            The prompt follows this symbol -- full-duplex.md when it is off,
-            half-duplex.md when it is on -- so the model is never told it can be
-            talked over by a build that gates the microphone.
+            The prompt follows the same runtime test the microphone does,
+            audio_io_full_duplex(): half-duplex.md whenever this is on, the
+            canceller failed to start, or the volume is above
+            AEC_FULL_DUPLEX_MAX_VOLUME. So the model is never told it can be
+            talked over by a device that gates the microphone.
 
 
     config AEC_FULL_DUPLEX_MAX_VOLUME
@@ -386,9 +388,10 @@ menu "Deepgram Agent Device"
             a floor event.
 
             Below the threshold nothing here runs. Set it lower and the
-            half-duplex gate returns above that volume, at which point the
-            device cannot be interrupted while the build-time prompt still tells
-            the user it can. That mismatch is why this is not on by default.
+            half-duplex gate returns above that volume. A volume change that
+            crosses it reopens the session once the agent finishes its sentence,
+            so the new prompt tells the user to tap rather than talk over it.
+            That reconnect, mid-conversation, is the cost of turning this on.
 
     config AEC_UPLINK_VAD
         bool "Only stream the microphone upstream while the agent speaks if someone is talking"
@@ -521,6 +524,19 @@ menu "Deepgram Agent Device"
         default 0 if AEC_NLP_NORMAL
         default 1 if AEC_NLP_AGGR
         default 2 if AEC_NLP_VERYAGGR
+
+    config AEC_BENCH_FAIL
+        bool "Bench: boot as if the echo canceller failed to start"
+        depends on AEC_ENABLE
+        default n
+        help
+            BENCH TOOL. Leave this off for anything you intend to use.
+
+            Skips aec_create_from_config(), so the path a real failure takes
+            runs on purpose. The microphone is then dropped during playback and
+            every session's prompt describes half duplex, because both follow
+            audio_io_full_duplex(), which needs the canceller running. The boot
+            log says "EVT duplex half (canceller not running)".
 
     config MIC_NS_ENABLE
         bool "Microphone noise suppression"

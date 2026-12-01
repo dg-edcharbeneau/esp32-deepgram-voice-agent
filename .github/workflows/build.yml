@@ -87,6 +87,7 @@ jobs:
       - name: Assembled system prompt
         run: |
           ./host/prompt.sh > /dev/null
+          ./host/prompt.sh --half > /dev/null
           ./host/prompt.sh --resumed > /dev/null
 
       # No tzdata dependency, unlike host/alarms.sh, so it can gate: a BOOT press
