@@ -3,6 +3,14 @@
 serial log.
 
     voice_demo.py [--port PORT] [--languages bg,es] [--no-reset] [--log FILE]
+    voice_demo.py --questions FILE [--json OUT] [--port PORT] [--log FILE]
+
+--questions speaks each line of FILE (blank lines and # comments skipped) in
+English and waits for the reply to finish playing. For each line it records
+what the board heard, the reply latency (the question ending to the board
+starting to speak), and self-interruptions: the board reporting user speech
+while the agent talks, when only the agent is talking. host/questions/ holds
+fixed sets, so runs compare; --json writes the results for that comparison.
 
 For each language: "Change your language to <it>." in English, a question in that
 language, "English, please" in that language, and a question in English. Every
@@ -46,6 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "build", "voice_demo")
 SPEAK_URL = "https://api.deepgram.com/v2/speak"
 ME = "flux-kit-en"   # the voice the "user" speaks English in
+BAUD = 1000000
 
 # One voice per language, as main/voices.c features it, and what to say in it.
 LANGS = {
@@ -124,12 +133,17 @@ class Board:
         (re.compile(r"never acknowledged|refused -- reopening|server error"), "trouble"),
         (re.compile(r"EVT beh INITIALIZING->"), "ready"),
         (re.compile(r"EVT beh SPEAKING->"), "quiet"),
+        (re.compile(r"EVT beh \w+->SPEAKING"), "speaking"),
+        (re.compile(r"dg_agent: user started speaking"), "uss"),
     ]
 
     def __init__(self, port, log, reset):
         self.port, self.events, self.lock = port, [], threading.Lock()
+        self.times = []   # when each event arrived, index for index with events
         self.log = open(log, "wb")
-        self.ser = serial.Serial(port, timeout=0.2)
+        # 1 Mbaud: the P4's console is a UART bridge at that rate, and the S3's
+        # USB serial ignores the rate entirely, so one value serves both.
+        self.ser = serial.Serial(port, BAUD, timeout=0.2)
         if reset:
             self.ser.dtr = False
             self.ser.rts = True
@@ -149,7 +163,7 @@ class Board:
                 time.sleep(0.5)   # USB CDC re-enumerates on reset
                 try:
                     self.ser.close()
-                    self.ser = serial.Serial(self.port, timeout=0.2)
+                    self.ser = serial.Serial(self.port, BAUD, timeout=0.2)
                 except serial.SerialException:
                     pass
                 continue
@@ -174,6 +188,7 @@ class Board:
                             elif kind == "stopped":
                                 self.ended = True
                             self.events.append((kind, m.group(1) if m.groups() else ""))
+                            self.times.append(time.time())
                         self._show(kind, m.group(1) if m.groups() else "")
                         break
 
@@ -197,6 +212,11 @@ class Board:
     def since(self, mark):
         with self.lock:
             return self.events[mark:]
+
+    def since_timed(self, mark):
+        """Like since(), as (kind, arg, arrival time) triples."""
+        with self.lock:
+            return [(k, a, t) for (k, a), t in zip(self.events[mark:], self.times[mark:])]
 
     def wait(self, kind, mark, secs):
         """The first `kind` event after `mark`, "stopped" if the session ended
@@ -309,6 +329,43 @@ def step(board, label, model, text, kind, lang_after, current, results):
     return current
 
 
+def ask(board, text, results):
+    """Say one line in English and wait for the reply to finish playing.
+
+    Latency runs from the question ending (afplay returning) to the board
+    starting to speak. A self-interruption is "user started speaking" after the
+    reply has started: the Mac is silent then, so it can only be the board
+    hearing its own reply."""
+    row = {"line": text, "heard": None, "answered": False, "latency_s": None,
+           "self_interruptions": 0, "retried": False}
+    results.append(row)   # now, so a session that ends mid-line still shows it
+    for attempt in (1, 2):
+        if board.ended:
+            raise SessionEnded
+        mark = board.mark()
+        print(f"\n{B}you{OFF}  {text}", flush=True)
+        play(speech(ME, text))
+        spoken = time.time()
+        heard = board.wait("heard", mark, 8)
+        if heard == "stopped":
+            raise SessionEnded
+        if heard:
+            row["heard"] = heard if isinstance(heard, str) else ""
+            break
+        print(f"    {YEL}not heard{OFF}" + (", saying it again" if attempt == 1 else ""), flush=True)
+        row["retried"] = True
+    if row["heard"] is None:
+        return
+    until_quiet(board, mark)
+    evs = board.since_timed(mark)
+    row["answered"] = any(k == "said" for k, _, _ in evs)
+    started = next((t for k, _, t in evs if k == "speaking"), None)
+    if started is not None:
+        row["latency_s"] = round(started - spoken, 2)
+        row["self_interruptions"] = sum(1 for k, _, t in evs if k == "uss" and t > started)
+    time.sleep(0.5)
+
+
 def verdict(row):
     if not row["heard"]:
         return False, "not heard"
@@ -333,16 +390,30 @@ def main():
                     help=f"comma-separated, from {','.join(k for k in LANGS if k != 'en')}")
     ap.add_argument("--no-reset", action="store_true", help="use the session already running")
     ap.add_argument("--log", default=os.path.join(CACHE, "serial.log"))
+    ap.add_argument("--questions", metavar="FILE",
+                    help="instead of the language demo, speak each line of FILE and time the reply")
+    ap.add_argument("--json", metavar="OUT", help="with --questions, also write the results here")
+    ap.add_argument("--linger", type=float, default=0, metavar="SECONDS",
+                    help="keep logging this long after the last line, e.g. for a "
+                         "CONFIG_AUDIO_RECORD dump, which prints once the session ends")
     args = ap.parse_args()
 
     if platform.system() != "Darwin":
         sys.exit("plays through afplay, so macOS only")
     if not os.environ.get("DEEPGRAM_API_KEY"):
         sys.exit("DEEPGRAM_API_KEY is not set")
-    langs = [l.strip() for l in args.languages.split(",") if l.strip()]
-    bad = [l for l in langs if l not in LANGS or l == "en"]
-    if bad:
-        sys.exit(f"unknown language(s): {','.join(bad)}")
+    lines = []
+    if args.questions:
+        with open(args.questions, encoding="utf-8") as f:
+            lines = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+        if not lines:
+            sys.exit(f"no lines in {args.questions}")
+        langs = []
+    else:
+        langs = [l.strip() for l in args.languages.split(",") if l.strip()]
+        bad = [l for l in langs if l not in LANGS or l == "en"]
+        if bad:
+            sys.exit(f"unknown language(s): {','.join(bad)}")
     port = args.port
     if not port:
         ports = glob.glob("/dev/cu.usbmodem*")
@@ -357,10 +428,13 @@ def main():
         for m, t in ((ME, f"Change your language to {name}."), (model, q), (model, back)):
             speech(m, t)
     speech(ME, LANGS["en"][2])
+    for t in lines:
+        speech(ME, t)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.log)), exist_ok=True)
     board = Board(port, args.log, reset=not args.no_reset)
     results = []
+    qresults = []
     try:
         if not args.no_reset:
             print(f"{DIM}resetting the board, waiting for its session...{OFF}", flush=True)
@@ -381,6 +455,7 @@ def main():
             if current != "en":
                 print(f"\n{RED}still in {name}: stopping here{OFF}", flush=True)
                 langs = []
+                lines = []
         for l in langs:
             model, name, q, back = LANGS[l]
             print(f"\n{B}--- {name} ---{OFF}", flush=True)
@@ -391,12 +466,46 @@ def main():
                 print(f"\n{RED}still in {name}: stopping here{OFF}", flush=True)
                 break
             current = step(board, "English question", ME, LANGS["en"][2], "q", "en", current, results)
+        for t in lines:
+            ask(board, t, qresults)
     except SessionEnded:
         print(f"\n{RED}the board ended its session{OFF}", flush=True)
     except KeyboardInterrupt:
         print("\nstopped", flush=True)
     finally:
+        # Here, not after the loop: a session that ends early is exactly when the
+        # CONFIG_AUDIO_RECORD dump starts printing, and closing the log first
+        # loses it.
+        if args.linger > 0:
+            print(f"\n{DIM}logging for {args.linger:.0f} s more...{OFF}", flush=True)
+            try:
+                time.sleep(args.linger)
+            except KeyboardInterrupt:
+                pass
         board.close()
+
+    if args.questions:
+        print(f"\n{B}Summary{OFF}  {DIM}latency: question end to the board speaking; "
+              f"self: user speech reported during a reply{OFF}")
+        for row in qresults:
+            lat = f"{row['latency_s']:.2f} s" if row["latency_s"] is not None else "   -  "
+            ok = row["heard"] is not None and row["answered"]
+            print(f"  {GRN + 'pass' if ok else RED + 'FAIL'}{OFF}  {lat}  "
+                  f"self {row['self_interruptions']}  {row['line']}")
+            if row["heard"]:
+                print(f"        {DIM}heard: {row['heard']}{OFF}")
+        lats = sorted(r["latency_s"] for r in qresults if r["latency_s"] is not None)
+        if lats:
+            print(f"\nmedian latency {lats[len(lats) // 2]:.2f} s over {len(lats)} replies; "
+                  f"{sum(r['self_interruptions'] for r in qresults)} self-interruptions")
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as f:
+                json.dump({"questions": args.questions, "log": args.log, "results": qresults},
+                          f, indent=2, ensure_ascii=False)
+            print(f"results: {args.json}")
+        print(f"Board log: {args.log}")
+        done = [r for r in qresults if r["heard"] is not None and r["answered"]]
+        sys.exit(0 if qresults and len(done) == len(lines) else 1)
 
     print(f"\n{B}Summary{OFF}")
     passed = 0

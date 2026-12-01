@@ -1358,6 +1358,10 @@ static void capture_task(void *arg)
                 aec_process(s_aec, mono + off, s_aec_ref + off, s_aec_out + off);
             }
             memcpy(mono, s_aec_out, CAPTURE_FRAMES * sizeof(int16_t));
+            /* Debug recording (CONFIG_AUDIO_RECORD_AEC): the reference and the
+             * cancelled microphone, here because the denoiser and the uplink
+             * gate below both change what an ERLE would measure. */
+            audio_rec_aec(s_aec_ref, mono);
 
             /* POST-AEC, and that is the point of computing it here rather than in
              * the loop above. The previous attempt reported "mic peak 28-34

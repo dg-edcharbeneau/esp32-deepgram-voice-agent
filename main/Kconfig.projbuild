@@ -111,20 +111,39 @@ menu "Deepgram Agent Device"
         default n
         help
             DEBUG ONLY. Records the first AUDIO_RECORD_SECONDS of every session
-            into PSRAM -- two channels, the raw microphone before echo
-            cancellation and exactly what was sent to Deepgram -- and prints it
-            to the console as base64 once the session ends.
+            into PSRAM -- the raw microphone before echo cancellation and
+            exactly what was sent to Deepgram, plus two more channels with
+            AUDIO_RECORD_AEC -- and prints it to the console as base64 once the
+            session ends.
             host/rec2wav.py turns a capture of that log into a WAV labelled
             with the session's request_id, aligned to the server's
             "seconds into call".
 
-            Costs ~2 kB x 2 of PSRAM per second recorded, a memcpy per 64 ms
-            block on the capture task, and a few seconds of console traffic
-            after each session. It records the room: do not leave it on.
+            Costs ~2 kB of PSRAM per channel per second recorded, a memcpy per
+            64 ms block on the capture task, and a few seconds of console
+            traffic after each session. It records the room: do not leave it
+            on.
+
+    config AUDIO_RECORD_AEC
+        bool "Also record the echo reference and the cancelled signal"
+        depends on AUDIO_RECORD
+        default y
+        help
+            Adds two channels: the echo-reference lane (ES7210 MIC3) and the
+            microphone after the canceller but before the denoiser and the
+            uplink gate. With the raw microphone beside them, host/erle.py
+            computes ERLE from energy over whole replies instead of reading it
+            off the mic-peak log line -- the job xiaozhi-esp32's AudioDebugger
+            does by streaming the microphone and reference to a PC.
+
+            Doubles the PSRAM per second recorded, so AUDIO_RECORD_SECONDS
+            defaults to 30 with it on: the same ~3.8 MB as 60 s of two
+            channels.
 
     config AUDIO_RECORD_SECONDS
         int "Seconds of each session to record"
         depends on AUDIO_RECORD
+        default 30 if AUDIO_RECORD_AEC
         default 60
         range 5 120
 

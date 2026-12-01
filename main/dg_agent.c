@@ -176,6 +176,15 @@ static volatile bool s_sending_ka;
  * guarding a call that must not be made at all. See dg_agent_stop().
  */
 static volatile uint32_t s_audio_dropped;
+/*
+ * Frames the uplink task offered that never reached the transport: send_bin
+ * returns -1 for a client-lock timeout or a connection already gone, and that
+ * return used to be thrown away, so the loss showed in neither counter. Its own
+ * variable because s_audio_dropped is written by the capture task and this by
+ * audio_send_task -- one writer each -- and dg_agent_audio_dropped() returns
+ * the sum.
+ */
+static volatile uint32_t s_send_failed;
 
 /* Reassembly buffer for JSON messages split across several DATA events. */
 static char *s_json;
@@ -3533,8 +3542,12 @@ static void audio_send_task(void *arg)
              * would leave the clock stale for the whole time it was blocked.
              */
             s_last_audio_ms = (uint32_t)(esp_timer_get_time() / 1000);
-            (void)esp_websocket_client_send_bin(s_client, (const char *)frame,
-                                                (int)len, AUDIO_SEND_TIMEOUT);
+            if (esp_websocket_client_send_bin(s_client, (const char *)frame,
+                                              (int)len, AUDIO_SEND_TIMEOUT) < 0) {
+                /* Never reached the transport, so LOCAL PATCH 2's count did
+                 * not see it either; see s_send_failed. */
+                s_send_failed++;
+            }
 
             /*
              * Stack headroom, reported once with real history behind it.
@@ -4089,7 +4102,7 @@ esp_err_t dg_agent_send_audio(const void *pcm, size_t len)
 
 uint32_t dg_agent_audio_dropped(void)
 {
-    return s_audio_dropped;
+    return s_audio_dropped + s_send_failed;
 }
 
 uint32_t dg_agent_transport_dropped(void)
