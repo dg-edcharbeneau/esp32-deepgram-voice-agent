@@ -24,6 +24,9 @@ what to send upstream. Deepgram decides when someone has interrupted.
   to start, the default build keeps the microphone open during playback with
   nothing cancelling it. Found by reading; never seen on a board.
 - **Stale text** in seven places, plus three minor ones.
+- **Waveshare's description of the board is accurate except for its "echo
+  cancellation circuit".** The schematic shows a passive tap that feeds the
+  software canceller its reference; it cancels nothing itself.
 - **The P4 runs the same code.** A capture shows its reference lane is live
   and the canceller converges. Nobody has talked over the agent on it yet.
 
@@ -208,6 +211,89 @@ Minor:
   `AUDIO_PA_IDLE_OFF_MS` help: "The amplifier (GPIO46)". That is the S3's
   pin. The P4's is GPIO 53, and it never idles off (below).
 
+## Waveshare's description of the S3 board
+
+Waveshare describes the board like this:
+
+> The ESP32-S3-Touch-AMOLED-1.75C is a high-performance, highly integrated MCU
+> board designed by Waveshare. It features a CNC-machined aluminum alloy case,
+> offering a compact and premium appearance. Onboard 1.75inch AMOLED
+> capacitive touch display, highly integrated power management chip, 6-axis
+> sensor (3-axis accelerometer and 3-axis gyroscope), low power audio codec,
+> echo cancellation circuit, and so on. Built-in speaker and with reserved
+> space for Lithium Batt, providing powerful support for rapid development and
+> product prototype validation.
+
+It was checked against the board's [published schematic][schematic], the BSP
+(`waveshare/esp32_s3_touch_amoled_1_75c`), an I2C scan of the board and the
+repo's photo of it. Everything holds except the echo cancellation circuit.
+
+### The "AEC" block, as drawn
+
+The block labelled "AEC" on the schematic (R37–R46, C75–C83) copies the
+codec's differential output, OUTP and OUTN, into ES7210 MIC3:
+
+- **DC blocking.** C75/C82 (0.47 µF) remove the codec output's DC bias, and
+  C76/C83 (0.22 µF) keep DC out of the ES7210.
+- **A divider.** R37/R44 (2.2k), R38/R45 (10k) and R39/R46 (20k) in series,
+  into R40 (4.3k) across the pair. R41 ("NC/3.3k") is a fitting option for
+  more attenuation.
+- **Filtering.** C79 (10 nF), C81 (2.2 nF) and C80 (100 pF) across the pair
+  roll off the highs and RF.
+
+Every part is passive, so the block cancels nothing: it hands the software
+canceller its reference. It taps the codec's own output pins, and the NS4150B
+amplifier takes its input from the same OUTP and OUTN nets (through C40/R26
+and C45/R28). So the reference is the signal before the amplifier, and carries
+none of the amplifier's or the speaker's distortion. A linear canceller can't
+remove what isn't in its reference, which is the reasoning behind keeping
+`CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME`.
+
+Modelled from the part values as a differential ladder:
+
+| | at 1 kHz | −3 dB point | 4 kHz | 8 kHz |
+|---|---|---|---|---|
+| R41 not fitted | −24.6 dB | 2.9 kHz | −5.1 dB | −12.3 dB |
+| R41 fitted (3.3k) | −31.6 dB | 3.0 kHz | −5.0 dB | −12.1 dB |
+
+The 4 kHz and 8 kHz columns are relative to 1 kHz. Both rows assume the
+ES7210's input draws little current; with 10k of input impedance the 1 kHz
+figure becomes −27.6 dB.
+
+That loss is why MIC3 gets its own gain, `CONFIG_AEC_REF_GAIN_DB` (12 dB). At
+0 dB the reference sat near −45 dBFS
+([Kconfig.projbuild:484-486](../../main/Kconfig.projbuild#L484-L486)). The
+roll-off above 3 kHz becomes part of the echo path the canceller's adaptive
+filter learns.
+
+The schematic also confirms the routing that
+[audio_codecs.h](../../main/audio_codecs.h) describes. R47 (51 Ω) joins ES7210
+SDOUT1/TDMOUT to GPIO10. R48, which would join SDOUT2 to the same line, is not
+fitted, so the 4-channel TDM frame on SDOUT1 is the only way MIC3 reaches the
+S3.
+
+### The description, claim by claim
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| Waveshare-designed ESP32-S3 board | True | Waveshare's logo on the schematic and the silkscreen. ESP32-S3R8 (8 MB PSRAM in the package) with 16 MB of flash (XM25QH128) |
+| "High-performance, highly integrated" | Marketing | Fair on parts count. On this project internal RAM is the limit: esp-sr's ~70 kB AFE didn't fit beside the display and TLS ([audio-path.md:127-144](../audio-path.md#L127-L144)) |
+| CNC-machined aluminium alloy case | Not verifiable here | Outside the schematic and the code. The [repo's photo](../images/device-orb.png) shows a round silver metal housing with two side buttons |
+| 1.75" AMOLED capacitive touch display | True | A CO5300 AMOLED controller at 466 x 466 and a CST9217 touch chip at I2C 0x5A, on a 31-pin flex connector (J3). The 1.75" figure is Waveshare's |
+| Highly integrated power management chip | True | AXP2101 (UP1) at 0x34: DC-DC converters, LDOs, a charger and a fuel gauge. It can't measure current, and the BSP has no driver for it; this repo has its own ([battery.c](../../main/battery.c)) |
+| 6-axis sensor | True | QMI8658 (U3) at 0x6B, found by the I2C scan in [clock.md:26-27](../clock.md#L26-L27). The BSP doesn't support it (`BSP_CAPS_IMU 0`) |
+| Low-power audio codec | True | ES8311 (U6) for playback, with an ES7210 four-channel ADC (U8) for the microphones and an NS4150B amplifier (U7). "Low power" is the maker's description; not measured here |
+| Echo cancellation circuit | **Misleading** | The "AEC" block above is a passive reference tap; the cancelling is software. Waveshare's BSP never uses it: it leaves `mic_selected` unset, so MIC3 is never powered, and with R48 not fitted the reference only reaches the S3 through the 4-channel TDM capture in [audio_codecs.c](../../main/audio_codecs.c) |
+| Built-in speaker | True | H3, the SPK pads: a 1511 cavity speaker, 8 Ω 1 W, per the schematic's part note, driven by the NS4150B |
+| Reserved space for a lithium battery | True | J1, a 2-pin PH1.25 connector marked BAT, wired to the AXP2101's charger. The bench unit runs on a 500 mAh cell |
+| "Powerful support for rapid development" | Marketing | The BSP covers the display, touch, speaker and microphones (`BSP_CAPS_*`). The buttons, the IMU, the power chip and the echo reference are left to the application |
+
+Also wrong in Waveshare's material, outside this description: the BSP's header
+lists an RTC on the I2C bus, and the board has none
+([clock.md:24-29](../clock.md#L24-L29)).
+
+[schematic]: https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C/raw/main/hardware/schematic/ESP32-S3-Touch-AMOLED-1.75C-schematic.pdf
+
 ## The P4
 
 **Nothing in the docs covers it.** [boards.md](../boards.md) lists the same
@@ -320,8 +406,8 @@ Each says whether it needs a person.
    can ask the questions. Read the `mic peak` lines marked
    `(agent speaking)`, and the volume from the boot line
    `codecs open: ... volume N`.
-6. **The P4 schematic.** Desk work: confirm the reference tap the capture
-   implies, as the S3's netlist was read for its `AEC ADC` block.
+6. **The P4 schematic.** Desk work: look for the reference tap the capture
+   implies, and compare it with the S3's block described above.
 
 ## How this was checked
 
@@ -332,6 +418,9 @@ Each says whether it needs a person.
 - **Compared** both boards' `sdkconfig.defaults*` and lock files, and the P4
   BSP (`waveshare/esp32_p4_wifi6_touch_lcd_xc` 3.0.1). It has no echo code and
   leaves `mic_selected` unset, as the S3's does.
+- **Read** the S3 board's published schematic for the reference tap and for
+  Waveshare's description, and modelled the tap's response from its part
+  values.
 - **Attributed** the P4 capture by its serial port and `bat=-1` (the P4 has no
   battery). The barge-in search covered all serial output kept from sessions
   between 2026-10-20 and 2026-11-20. Every barge-in in it predates the P4.
