@@ -17,7 +17,7 @@ is to hand.
 | --- | --- | --- | --- |
 | CPU | 240 MHz | 240 MHz | **80 MHz** |
 | radio | full power | min modem sleep | **max modem sleep** |
-| speaker amplifier | on | off 5 s after the last sound | off |
+| speaker amplifier | on | off 60 s after the last sound | off |
 | microphone | open, echo cancelling | parked | parked |
 | panel | 100 %, ~30 fps | 100 %, ~30 fps | 100 % at 5 fps, **40 % after 2 min, off after 5** |
 | deep idle | -- | -- | **once the panel is off: light sleep** (below) |
@@ -67,11 +67,15 @@ panel is awake, maximum (sleeping through the listen interval) while it sleeps.
 so a start does not wait for the loop's next pass.
 
 **The speaker amplifier is off when nothing plays.** Its enable pin (GPIO46)
-goes low once nothing has been written for `CONFIG_AUDIO_PA_IDLE_OFF_MS` (5 s),
-and high again before the next write, with 20 ms for it to come up. Only the
-amplifier: the ES8311 stays open and clocking silence, because reopening the
-codec per turn clicks. If the amplifier's own start is ever heard, raise the
-delay or set it to 0.
+goes low once nothing has been written for `CONFIG_AUDIO_PA_IDLE_OFF_MS` (60 s,
+on battery only), and high again before the next write, with 20 ms for it to
+come up. It was 5 s until waking the amplifier turned out to disturb the echo
+canceller: switching on changes the echo path faster than the canceller
+follows, and at 5 s any pause in a conversation put the next reply inside that
+window. 60 s outlasts the pauses and still switches it off between sessions.
+Only the amplifier: the ES8311 stays open and clocking silence, because
+reopening the codec per turn clicks. If the amplifier's own start is ever
+heard, raise the delay or set it to 0.
 
 **The sleeping clock dims, then goes off.** It comes up at full brightness, to
 be read across a room, dims to `CONFIG_UI_SLEEP_DIM_PCT` (40 %) after

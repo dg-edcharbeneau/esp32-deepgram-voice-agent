@@ -54,15 +54,25 @@ so the agent can be talked over. These are the knobs for changing that or for
 bringing it up on different hardware. See
 [notes/echo-cancellation.md](notes/echo-cancellation.md) for the measurements.
 
+The device checks at runtime as well: if the canceller didn't start, or the
+volume is above `CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME`, it runs half duplex and the
+session's prompt says so. The boot log names the mode and the reason
+(`EVT duplex full (canceller running)`), and the `TLM` line carries `dx=`. See
+[What reaches Deepgram while the agent talks](audio-path.md#what-reaches-deepgram-while-the-agent-talks).
+
 | Option | Default | When to change it |
 |---|---|---|
 | `CONFIG_AEC_ENABLE` | on | off returns the device to half duplex — no canceller, no voice barge-in, and ~14.7 kB internal RAM and ~6 fps back |
 | `CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS` | off | on to close the mic during playback while keeping the canceller. The setting to reach for when bringing this up on unfamiliar hardware |
-| `CONFIG_AEC_UPLINK_VAD` | on | leave on. Withholds blocks with no speech during playback; without it the uplink saturates TLS and the session drops |
+| `CONFIG_AEC_UPLINK_VAD` | on | leave on. It withholds quiet blocks during playback. Without it, at volume 70 the largest free internal block fell to 1,792 B, beside the 1,630 B TLS allocation whose failure drops the session |
 | `CONFIG_AEC_UPLINK_VAD_PEAK` | 200 | scales with the mic gain (400 was the 24 dB value). Raise if the reply keeps the uplink open, lower if interruptions only land in the agent's pauses. Read `out=` in the `mic peak` log, or record a session |
 | `CONFIG_AEC_NLP_LEVEL` | normal | more suppression, but it suppresses hardest during double-talk — the barge-in moment |
 | `CONFIG_AEC_REF_GAIN_DB` | 12 dB | reference lane too quiet or clipping; check `ref=` in the `mic peak` log |
-| `CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME` | 100 | lower only if barge-in works quietly and fails loud. Below 100 it silently reverts to half duplex above that volume while the prompt still promises full |
+| `CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME` | 100 | lower only if barge-in works quietly and fails loud. Above it the device runs half duplex, and a volume change that crosses it reopens the session after the reply, so the prompt matches |
+| `CONFIG_AEC_IDLE_PASSTHROUGH` | on | off only to compare. On, the raw microphone goes upstream while the speaker is silent, because the adapted canceller damaged the user's first words after a reply |
+| `CONFIG_AEC_BENCH_FAIL` | off | bench only: skips creating the canceller, to test the half-duplex fallback |
+| `CONFIG_AUDIO_UPLINK_MULAW` | off | halves the uplink to 16 kB/s, but on this board it costs recognition: near-end speech reaches the uplink too quietly for mu-law. See its help |
+| `CONFIG_AUDIO_RECORD_AEC` | on, with `CONFIG_AUDIO_RECORD` | records the reference and the cancelled signal beside the raw and sent lanes, for `host/erle.py`. Recordings default to 30 s with it |
 
 ---
 

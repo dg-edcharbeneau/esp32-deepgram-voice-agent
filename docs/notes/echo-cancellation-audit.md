@@ -7,6 +7,10 @@
 >
 > For the history and the measurements behind the design, see
 > [echo-cancellation.md](echo-cancellation.md).
+>
+> **Status, 2026-12-01.** Open items 1-3 are closed, and the board has been
+> measured with recordings since: see [Since the audit](#since-the-audit).
+> Everything else below stands as written, line numbers included.
 
 ## Summary
 
@@ -449,18 +453,48 @@ What it doesn't show:
   was listening.
 - **ERLE at a known volume**, or over more than one reply.
 
+## Since the audit
+
+Work on the `xiaozhi-improvements` branch, 2026-11-30 to 12-01, taking what
+works from xiaozhi-esp32. Measured on the S3 at volume 70 and 18 dB of mic
+gain, with the Mac speaking six fixed questions (`host/voice_demo.py
+--questions`) and the recorder on, one run per configuration.
+
+- **The fallback gap is closed** (`558de03`). Duplex is decided at runtime from
+  whether the canceller runs, as xiaozhi does, and the prompt follows it per
+  session. On the S3, a bench build that skips the canceller
+  (`CONFIG_AEC_BENCH_FAIL`) logged `EVT duplex half (canceller not running)`.
+- **The recorder now keeps the reference and the canceller's output**
+  (`fa4eda5`), so ERLE comes from energy over whole replies rather than the
+  3 s log line. Long replies: about 32-35 dB median, about 15 dB at the 10th
+  percentile.
+- **18 dB isn't clip-free.** Both microphones hit full scale 284-457 times in
+  each long reply, against the "no clipping" the docs had.
+- **The canceller damaged the user's words after a reply.** Replaying the
+  recorded lanes into Flux showed the raw microphone heard right where the
+  canceller's output was garbled. While the speaker is silent the raw
+  microphone now goes upstream (`4d9a2aa`, `CONFIG_AEC_IDLE_PASSTHROUGH`).
+- **The uplink gate stays.** With it off, the largest free internal block fell
+  to 1,792 B, beside the 1,630 B allocation whose failure drops the session.
+  xiaozhi cuts the bandwidth with Opus instead, which the Agent API refuses.
+  Mu-law, which it accepts, kept the block at 14,848 B but cost recognition at
+  this board's quiet uplink level (`dcb0e43`, off by default).
+- **The stale text, the duplex wording and the convergence gate** are fixed or
+  documented in the code comments, the Kconfig help and
+  [audio-path.md](../audio-path.md#what-reaches-deepgram-while-the-agent-talks).
+
 ## Open items
 
-Each says whether it needs a person.
+Each says whether it needs a person. 1-3 are done.
 
-1. **Close the fallback gap.** Code; unattended. Check it with a bench build
-   that forces `s_aec` to `NULL`. The greeting is enough playback: with the
-   fix, no `mic peak ... (agent speaking)` lines appear during it, because the
-   level log runs after the gate.
+1. **Close the fallback gap.** Done in `558de03`. Code; unattended. Check it
+   with a bench build that forces `s_aec` to `NULL`. The greeting is enough
+   playback: with the fix, no `mic peak ... (agent speaking)` lines appear
+   during it, because the level log runs after the gate.
 2. **Fix the stale text**, and reword the duplex constraint as matching frame
-   widths (see the xiaozhi section). Docs; unattended.
+   widths (see the xiaozhi section). Done. Docs; unattended.
 3. **Document the convergence gate** in [audio-path.md](../audio-path.md),
-   with its effect on barge-in after a boot. Docs; unattended.
+   with its effect on barge-in after a boot. Done. Docs; unattended.
 4. **Barge-in on the P4. Needs a person.** Flash the P4 and capture its
    console (1,000,000 baud; opening the port resets the board). Ask for
    something long, such as "Tell me a story about a lighthouse." While it

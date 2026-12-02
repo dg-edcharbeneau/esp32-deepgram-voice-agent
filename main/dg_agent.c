@@ -97,7 +97,9 @@ static const char *TAG = "dg_agent";
  * so a congested socket costs one frame and 150 ms, while a frame that has
  * started going out still gets the full deadline to finish.
  *
- * The better structure is still to move the send off the capture task entirely.
+ * The send has since moved off the capture task entirely: audio_send_task()
+ * owns it, so a congested socket now stalls the uplink task, never the
+ * microphone. See the note on the uplink queue below.
  */
 #define AUDIO_SEND_TIMEOUT SEND_TIMEOUT
 
@@ -127,9 +129,9 @@ static volatile bool s_suppress_state;
  * dg_agent_stop() can assert before it touches the client -- which is the
  * property that was missing, and the reason this is worth the extra task.
  *
- * Four frames of slack. Each is 80 ms, so this is 320 ms -- enough to ride out a
- * retransmission burst, short enough that what finally goes out is still worth
- * hearing. Overflowing drops the NEWEST frame rather than growing a backlog of
+ * Four frames of slack. Each is one capture block, 64 ms with the canceller on
+ * (80 ms without), so this is 256 ms -- enough to ride out a retransmission
+ * burst, short enough that what finally goes out is still worth hearing. Overflowing drops the NEWEST frame rather than growing a backlog of
  * stale speech, which is the same trade transport_ws.c's LOCAL PATCH 2 already
  * makes one layer down: drop a frame, never a session.
  */
@@ -150,8 +152,8 @@ static volatile bool s_suppress_state;
 #endif
 #define AUDIO_QUEUE_BYTES  (AUDIO_QUEUE_FRAMES * (AUDIO_FRAME_BYTES + 16))
 
-/* PSRAM: it is 10 kB that nothing touches from an ISR, and internal RAM is what
- * runs out first on this board once the display is up. */
+/* PSRAM: it is 8 kB (4 kB with mu-law) that nothing touches from an ISR, and
+ * internal RAM is what runs out first on this board once the display is up. */
 static RingbufHandle_t s_audio_rb;
 static TaskHandle_t s_send_task;
 /*
@@ -3893,7 +3895,7 @@ esp_err_t dg_agent_init(const dg_agent_callbacks_t *callbacks)
      * and must not share a core with the task feeding it.
      *
      * 4096 rather than the keepalive's 3072 because this runs send_bin down
-     * through mbedtls 12.5 times a second rather than once every five seconds --
+     * through mbedtls 15.6 times a second rather than once every five seconds --
      * the same depth, far more often, so the margin is worth 1 kB.
      */
     s_audio_rb = xRingbufferCreateWithCaps(AUDIO_QUEUE_BYTES, RINGBUF_TYPE_NOSPLIT,
@@ -4100,7 +4102,7 @@ esp_err_t dg_agent_send_audio(const void *pcm, size_t len)
 
     /*
      * NON-BLOCKING, AND THAT IS THE ENTIRE POINT. This runs on the capture task,
-     * which also drives the display tap and must come back for the next 80 ms
+     * which also drives the display tap and must come back for the next 64 ms
      * chunk whatever the network is doing. A zero wait means a congested uplink
      * costs one frame here instead of stalling the task that owns the microphone
      * -- and, more importantly, means this task never holds the client lock that
@@ -4119,7 +4121,7 @@ esp_err_t dg_agent_send_audio(const void *pcm, size_t len)
     xRingbufferSendComplete(s_audio_rb, slot);
 #else
     if (xRingbufferSend(s_audio_rb, pcm, len, 0) != pdTRUE) {
-        /* Counted rather than logged: at 12.5 frames/s a log line per drop is
+        /* Counted rather than logged: at 15.6 frames/s a log line per drop is
          * its own denial of service, and the count rides the TLM line. */
         s_audio_dropped++;
         return ESP_ERR_TIMEOUT;

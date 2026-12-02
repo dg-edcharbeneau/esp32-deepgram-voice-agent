@@ -38,11 +38,12 @@ static const char *TAG = "audio_io";
 /*
  * 32, and it is not about audio quality.
  *
- * The ES7210 emits a 4x16-bit TDM frame -- 64 bits -- and the S3's I2S RX cannot
- * be put in TDM mode independently, because RX and TX share BCLK/WS in full
- * duplex and must be configured identically. Reading the same 64 bits as
- * 2 channels x 32 bits gets the whole frame through standard I2S, one 32-bit
- * word carrying two 16-bit lanes.
+ * The ES7210 emits a 4x16-bit TDM frame -- 64 bits -- and RX and TX share
+ * BCLK/WS in full duplex, so playback's frame must be 64 bits too. Reading the
+ * same 64 bits as 2 channels x 32 bits gets the whole frame through standard
+ * I2S, one 32-bit word carrying two 16-bit lanes, with playback in matching
+ * 32-bit slots. It is the width that must match, not the mode: see the note in
+ * audio_codecs.c.
  *
  * es7210_set_fs() is written for exactly this: in TDM mode with channel <= 2 and
  * channel_mask == 0 it halves the requested width, so asking for 32 programs
@@ -1552,9 +1553,14 @@ static void capture_task(void *arg)
          *
          * So during playback, forward a block only if the POST-AEC signal has
          * real energy in it. `mono` is already the cancelled signal here, which
-         * is the whole reason this can work: residual echo is a few tens of
-         * counts while somebody talking over the agent is an order of magnitude
-         * above that, so the test separates cleanly on a plain peak.
+         * is what makes the cut worth having: in the reply's quiet passages
+         * residual echo stays under 100 and nothing is sent.
+         *
+         * IT DOES NOT SEPARATE ECHO FROM A VOICE. Residual echo crosses 400 in
+         * loud passages, so at the default 200 the uplink is open for most of a
+         * reply (about 86% measured; see AEC_UPLINK_VAD_PEAK's help). That
+         * costs only bandwidth, and whether someone interrupted stays
+         * Deepgram's call.
          *
          * MEASURED ON THE CANCELLED SIGNAL, NOT THE MICROPHONE. Reading the raw
          * lanes here would see the agent's own voice at full strength and hold

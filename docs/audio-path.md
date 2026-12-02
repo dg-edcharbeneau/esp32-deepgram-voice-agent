@@ -24,9 +24,13 @@ matching the proven configuration; Deepgram is mono both ways. Playback
 duplicates each mono sample into L+R, capture averages L+R back down to one.
 
 With `CONFIG_AEC_ENABLE` the *width* changes but the channel count does not: the
-ES7210 emits a 4x16-bit TDM frame and the S3 reads it as 2 channels x 32 bits,
-because RX and TX share BCLK/WS in full duplex and cannot be configured
-separately. Each 32-bit word carries two 16-bit lanes, ordered
+ES7210 emits a 4x16-bit TDM frame and the chip reads it as 2 channels x 32 bits.
+RX and TX share BCLK/WS in full duplex, so the two directions' frames must be
+the same width, and playback goes out in the same two 32-bit slots. It is the
+width that has to match, not the mode: xiaozhi-esp32's fix for another S3 board
+keeps RX in TDM against 32-bit standard TX
+([audit](notes/echo-cancellation-audit.md#its-newest-commit-uses-this-repos-frame-width-design)).
+Each 32-bit word carries two 16-bit lanes, ordered
 `[ref, mic, dead, mic]`, and capture averages the two microphone lanes while the
 reference feeds the canceller. Playback left-justifies each mono sample into the
 32-bit slot. See [notes/echo-cancellation.md](notes/echo-cancellation.md).
@@ -124,7 +128,7 @@ Lane 2 being permanently dead is the control that identifies the ordering rather
 than guessing it — and the slot order is *not* MIC1/2/3/4, because a 32-bit word
 arrives MSB-first and stores little-endian so each pair swaps in memory.
 
-**Cancellation is where it stops, and it stops on RAM.** `espressif/esp-sr`'s
+**In August 2026, cancellation stopped there, on RAM.** `espressif/esp-sr`'s
 AFE does the job on paper — `input_format = "MMNR"`, `aec_init = true`, 16-bit
 16 kHz, already this project's format — and it initialises without complaint.
 What it needs is about **70 kB of internal RAM**, against the ~78 kB free once
@@ -139,9 +143,18 @@ esp_transport_write() returned 0
 The whole experiment is in `a4fa137` with the measurements. Internal RAM is
 the binding constraint on this board — see [Threading and
 memory](#threading-and-memory) — and a 70 kB canceller
-does not fit next to a 466x466 display and a TLS socket. So the gate stays on,
+does not fit next to a 466x466 display and a TLS socket. So the gate stayed on,
 and the AEC scaffolding was removed rather than left in the tree implying a
-capability the device does not have.
+capability the device did not have.
+
+**Then the 70 kB turned out to be the AFE, not the canceller** (2026-08-25).
+esp-sr also ships a standalone AEC — `aec_create_from_config()` /
+`aec_process()`, no ring buffers and no model stages — published at
+**8.2–26.9 kB of internal RAM** depending on mode, against 66,219 B free with a
+live session. That reopened the question `a4fa137` had closed. The standalone
+canceller is the one this firmware runs, measured on the device from
+2026-08-29 (below); the price list and the budget are in
+[notes/echo-cancellation.md](notes/echo-cancellation.md).
 
 It was long assumed here that if barge-in were revisited, the cheap route would be
 a **double-talk detector** rather than full cancellation: learn the room's
@@ -172,23 +185,80 @@ talking over the agent from the residual echo.
 The second was a volume artifact — every measurement above was taken at volume
 100. The first was bandwidth rather than cancellation, and is fixed by sending
 less: `CONFIG_AEC_UPLINK_VAD` forwards a block during playback only when the
-**post-AEC** level clears a threshold, so residual echo costs no uplink and a
-real interruption still gets through.
+**post-AEC** level clears a threshold, so the reply's quiet passages cost no
+uplink and a real interruption still gets through.
+
+Sending fewer bytes instead was measured in December. The Agent API refuses
+Opus; G.711 mu-law (`CONFIG_AUDIO_UPLINK_MULAW`) halves the uplink, and with
+the gate off it kept the largest free internal block at 14,848 B where linear16
+fell to 1,792. But near-end speech reaches the uplink quietly, peaks of −38 to
+−34 dBFS, and at that level mu-law's quantising changed 6 of 18 replayed
+utterances' transcripts, 2 of them from right to wrong. So it is off by
+default, and the gate stays.
 
 **Full duplex works and is the shipping default**, measured across volumes 70
 and 100. The **tap on the centre button** stays regardless: it works in any room,
 needs no canceller, and remains the interrupt for a half-duplex build.
 
 The whole investigation, including the measurement errors made along the way, is
-in [notes/echo-cancellation.md](notes/echo-cancellation.md).
+in [notes/echo-cancellation.md](notes/echo-cancellation.md), and a check of
+these docs against the code is in
+[notes/echo-cancellation-audit.md](notes/echo-cancellation-audit.md).
 
-**Update, 2026-08-25: the 70 kB was the AFE, not the canceller.** esp-sr also
-ships a standalone AEC — `aec_create_from_config()` / `aec_process()`, no ring
-buffers and no model stages — published at **8.2–26.9 kB of internal RAM**
-depending on mode, against 66,219 B free with a live session. That is a different
-answer to the question `a4fa137` asked. Nothing has been measured on the device;
-the price list, the budget, the two remaining candidates and the open risks are
-in [docs/notes/echo-cancellation.md](notes/echo-cancellation.md).
+### What reaches Deepgram while the agent talks
+
+Between the canceller and the uplink, `capture_task` decides block by block
+what goes up. In order:
+
+```
+downmix → AEC (or the raw downmix, when the speaker has gone quiet)
+        → convergence gate → duplex gate → uplink VAD verdict → NS
+        → level log → session gate → tap → sink (unless an uplink hold is on)
+```
+
+**Duplex is decided at runtime, by one test.** `audio_io_full_duplex()` is true
+when full duplex is compiled in, the canceller is running, and the volume is
+at or under `CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME`. Otherwise capture is dropped
+during playback, as in a half-duplex build. That covers a canceller that
+failed to start: it used to leave the microphone open with nothing cancelling
+it, which is the self-conversation the gate exists to prevent. The system
+prompt follows the same test, rebuilt on every connect, so the model is told
+the truth about interrupting. A volume change that crosses the ceiling reopens
+the session once the agent finishes its sentence. The boot log says which mode
+and why, `EVT duplex full (canceller running)`, and the `TLM` line carries
+`dx=full|half`. `CONFIG_AEC_BENCH_FAIL` skips creating the canceller, to test
+the fallback on a bench.
+
+**A convergence gate holds the first second back.** The canceller knows nothing
+at boot, and the greeting is the first audio it hears; in three empty-room runs
+it leaked enough of that first burst for Deepgram to transcribe the agent's own
+greeting back as the user, twice. So until the canceller has seen 16 blocks
+with a reference peak over 500, about a second of the agent actually speaking,
+capture during playback is dropped whatever the duplex mode. The canceller
+still gets every block; only its output is held back. It happens once per
+boot, and it means **the first second or so of agent speech after a boot can't
+be interrupted by voice.** The log marks the end: `AEC converged (16 blocks of
+reference audio)`.
+
+**While the speaker is silent, the raw microphone goes up**
+(`CONFIG_AEC_IDLE_PASSTHROUGH`, on). Once nothing has played for the 300 ms
+playback tail and the reference lane has stayed quiet for three blocks, the
+canceller's output is set aside and the averaged microphones go upstream
+instead. There is no echo left to cancel then, and an adapted canceller was
+measured damaging the user's next words: replaying one recording into Flux,
+the raw microphone gave "Tell me three short sentences about the ocean." and
+the canceller's output "How many three short sentences about the ocean". The
+canceller still processes every block, so it stays converged for the next
+reply, and playback is unchanged.
+
+**During playback, the uplink VAD** forwards a block only when its post-AEC
+peak clears `CONFIG_AEC_UPLINK_VAD_PEAK`, as described above. It saves
+bandwidth in the reply's quiet passages; it does not tell echo from a voice.
+
+**An uplink hold covers tones.** A pure tone is what the canceller handles
+worst, and its residue can read as someone barging in. So while an alarm
+chimes into a live session, or the Echo game is up, nothing goes upstream. The
+canceller and the display still see every block.
 
 ## Noise suppression
 
@@ -230,7 +300,9 @@ device, including the noisy-room users it is meant to protect. That is the one
 way this default could actively harm the people it is for, and it is the reason
 the mode question is still listed as open rather than closed.
 
-Order in `capture_task`, and every position in it was argued for:
+Where the denoiser sits in `capture_task` (the full order, gates included, is in
+[What reaches Deepgram while the agent talks](#what-reaches-deepgram-while-the-agent-talks)),
+and every position in it was argued for:
 
 ```
 downmix → AEC → uplink VAD verdict → NS → level log → session gate → tap → sink
@@ -405,8 +477,9 @@ post-AEC signal exactly as it did before any of this existed and its threshold
 keeps its original meaning. The denoiser still sits ahead of the tap and the
 sink, so the orb and Deepgram both get cleaned audio.
 
-Order in `capture_task` is now: downmix → AEC → uplink VAD verdict → **NS** →
-level log → session gate → tap → sink.
+So the denoiser comes after the VAD verdict: downmix → AEC → uplink VAD verdict →
+**NS** → level log → session gate → tap → sink, with the gates added since
+shown in the full order above.
 
 ### The 64 ms, and where it comes from
 
@@ -511,7 +584,9 @@ was sent) split the failure in two:
   is Deepgram-side, and the recording reproduces it.
 
 What fixed the device half, measured: `CONFIG_MIC_IN_GAIN` 24 -> 18 dB (no
-clipping; residual echo under 100 in quiet passages), `CONFIG_AEC_UPLINK_VAD_PEAK` 400 -> 200 (the
+clipping seen then, though December's recordings at volume 70 found both mics
+at full scale 284-457 times in each long reply; residual echo under 100 in
+quiet passages), `CONFIG_AEC_UPLINK_VAD_PEAK` 400 -> 200 (the
 same threshold at the lower gain -- left at 400 it chopped a talking-over voice
 into fragments, and interruptions only landed in the agent's pauses), with noise
 suppression on. 30 dB was tried and is worse than 24: the device heard itself read

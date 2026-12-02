@@ -219,8 +219,12 @@ menu "Deepgram Agent Device"
             Spoken-safe, like everything else the device says -- no markdown, no
             brackets, and no dashes, which are read out. "..." is the pause.
 
-            SHORT IS NOT A STYLE CHOICE HERE. There is no barge-in on this board,
-            so every second of greeting is a second the listener cannot interrupt.
+            SHORT IS NOT A STYLE CHOICE HERE. After a boot the greeting is the
+            first thing the echo canceller hears, and until it has heard about a
+            second of the agent, the microphone is held back during playback
+            (the convergence gate, docs/audio-path.md). So the start of the
+            first greeting cannot be interrupted by voice, and in half duplex
+            no greeting can be.
 
             Sent only when there is no history to replay, so a session reopened by
             a voice change does not greet again.
@@ -299,10 +303,12 @@ menu "Deepgram Agent Device"
               30 dB  31% of mic blocks clipped during replies, the canceller let
                      the echo through, and the device heard itself read the time
                      and answered it.
-              18 dB  no clipping; residual echo under 100 in quiet passages
-                     (it crosses 400 in loud ones -- see AEC_UPLINK_VAD_PEAK);
-                     interruptions
-                     detected reliably.
+              18 dB  no clipping seen; residual echo under 100 in quiet
+                     passages (it crosses 400 in loud ones -- see
+                     AEC_UPLINK_VAD_PEAK); interruptions detected reliably.
+            Not quite clean, measured again 2026-12-01 with the recorder's raw
+            lane: at volume 70 both microphones hit full scale 284-457 times in
+            each long reply. Brief, against 24 dB's pinned microphone.
             spec_analyzer_radial uses 24 dB, which is right for a device that
             never listens while it plays. Lowering this needs AEC_UPLINK_VAD_PEAK
             lowered with it: see there.
@@ -462,13 +468,20 @@ menu "Deepgram Agent Device"
             cannot help. Sending less can.
 
             So while the agent is speaking, only forward blocks whose POST-AEC
-            level clears AEC_UPLINK_VAD_PEAK. With the room quiet the residual
-            echo is a few tens of counts and nothing is sent; when someone talks
-            over the agent the cancelled signal jumps by an order of magnitude
-            and the uplink opens. Normal listening, with the speaker idle, is
-            completely unaffected -- this only ever applies during playback.
+            level clears AEC_UPLINK_VAD_PEAK. In the reply's quiet passages the
+            residual echo stays under 100 and nothing is sent. In loud ones it
+            crosses the threshold too, so the uplink is open for most of a reply
+            (see AEC_UPLINK_VAD_PEAK): this cuts bandwidth, it does not detect
+            echo. Normal listening, with the speaker idle, is completely
+            unaffected -- this only ever applies during playback.
 
             The display tap is NOT gated by this: the orb keeps drawing the room.
+
+            Sending fewer bytes with this off was measured on 2026-12-01:
+            AUDIO_UPLINK_MULAW kept the largest free internal block at 14,848 B
+            where linear16 took it to 1,792, beside the 1,630 B allocation
+            above. But mu-law costs recognition at this board's uplink level,
+            so this stays on.
 
     config AEC_UPLINK_VAD_PEAK
         int "Post-AEC peak that counts as speech during playback"
@@ -713,9 +726,9 @@ menu "Deepgram Agent Device"
         default 60000
         range 0 600000
         help
-            The amplifier (GPIO46) draws current even into silence, and the
-            speaker is open for the device's whole life -- the codec stays
-            open because reopening it clicks. So only the amplifier is
+            The amplifier (GPIO46 on the S3) draws current even into silence,
+            and the speaker is open for the device's whole life -- the codec
+            stays open because reopening it clicks. So only the amplifier is
             switched: off once nothing has played for this long, back on
             before the next sound, with 20 ms for it to come up. If a click or
             a clipped first syllable is heard, raise this or set 0 to keep it
@@ -731,7 +744,8 @@ menu "Deepgram Agent Device"
             reply started inside that window. 60 s outlasts a conversation's
             pauses and still switches it off between sessions.
 
-            On battery only: on external power the amplifier stays on.
+            On battery only: on external power the amplifier stays on. That
+            means always on the P4, which has no battery.
 
     config AUDIO_CAPTURE_ALWAYS
         bool "Keep visualizing the microphone while the session is stopped"
@@ -745,8 +759,9 @@ menu "Deepgram Agent Device"
 
             Turning it on removes that gate, which is the only practical way to
             calibrate the microphone: with a live session, speaking makes the
-            agent answer, and the half-duplex mic gate then deafens the mic
-            for most of the measurement. In one acoustic session ten of twelve
+            agent answer, and its reply spoils most of the measurement: in half
+            duplex the mic gate deafens the mic, and in full duplex the mic
+            hears the agent. In one acoustic session ten of twelve
             recorded segments were the agent's own voice and only two were the
             microphone. With this on you can stop the session -- so nothing can
             talk back -- and still read microphone levels off the telemetry.
