@@ -26,6 +26,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A board whose microphone ADC answers at another address now boots.** The
+  ES7210's address is set by two pins, 0x40-0x43. Both boards are wired for
+  0x40, but one S3 that had worked came up at 0x42, most likely from a loose
+  address pin. The firmware assumed 0x40, failed to open the codecs, and
+  rebooted every second with nothing on screen, through a full flash erase,
+  the v0.11.0 release and a boot with the battery out. It now tries 0x40,
+  then 0x41-0x43, and logs `EVT es7210 at 0x42` when the address differs.
 - **Conversations on the P4 no longer lose their connection seconds in.** On
   Wi-Fi 6 (802.11ax), the board's ESP32-C6 stopped sending a few seconds into
   a conversation, on any access point. The P4 now joins with 802.11b/g/n, as

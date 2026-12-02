@@ -179,6 +179,35 @@ static esp_err_t i2s_bring_up(void)
     return (s_data_if != NULL) ? ESP_OK : ESP_FAIL;
 }
 
+/*
+ * The ES7210's I2C address, found rather than assumed. Returns it in the 8-bit
+ * form esp_codec_dev takes.
+ *
+ * Its AD0/AD1 pins set it, 0x40-0x43, read once at power-up. Both boards strap
+ * 0x40, esp_codec_dev's default. But on 2026-12-02 an S3 that had run at 0x40
+ * came up at 0x42 on every boot -- through a full flash erase, the v0.11.0
+ * release, and a boot with the battery out -- most likely an AD1 pin that has
+ * lost contact. Assuming 0x40 failed the codec open there, and the
+ * ESP_ERROR_CHECK on that reboot-looped the device with nothing on screen.
+ *
+ * 0x40 is tried first, so a board strapped as designed finds it at once.
+ */
+static uint8_t es7210_addr(i2c_master_bus_handle_t i2c)
+{
+    const uint8_t base = ES7210_CODEC_DEFAULT_ADDR >> 1;
+    for (uint8_t a = base; a <= base + 3; a++) {
+        if (i2c_master_probe(i2c, a, pdMS_TO_TICKS(20)) == ESP_OK) {
+            if (a != base) {
+                ESP_LOGW(TAG, "EVT es7210 at 0x%02x, not 0x%02x: an address pin reads high",
+                         a, base);
+            }
+            return (uint8_t)(a << 1);
+        }
+    }
+    ESP_LOGE(TAG, "ES7210 not found at 0x%02x-0x%02x", base, base + 3);
+    return ES7210_CODEC_DEFAULT_ADDR;
+}
+
 esp_err_t audio_codecs_init_tdm(esp_codec_dev_handle_t *out_spk,
                                 esp_codec_dev_handle_t *out_mic)
 {
@@ -241,7 +270,7 @@ esp_err_t audio_codecs_init_tdm(esp_codec_dev_handle_t *out_spk,
     /* ---- microphone: ES7210, and the one field that matters ---- */
     audio_codec_i2c_cfg_t mic_i2c = {
         .port = BSP_I2C_NUM,
-        .addr = ES7210_CODEC_DEFAULT_ADDR,
+        .addr = es7210_addr(i2c),
         .bus_handle = i2c,
     };
     const audio_codec_ctrl_if_t *mic_ctrl = audio_codec_new_i2c_ctrl(&mic_i2c);
