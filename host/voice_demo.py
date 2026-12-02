@@ -163,6 +163,15 @@ class Board:
                 time.sleep(0.5)   # USB CDC re-enumerates on reset
                 try:
                     self.ser.close()
+                except serial.SerialException:
+                    pass
+                # The S3 comes back as usbmodem101 or usbmodem1101, not always
+                # the name it left as; with one board attached, follow it.
+                if not os.path.exists(self.port):
+                    found = glob.glob("/dev/cu.usbmodem*")
+                    if len(found) == 1:
+                        self.port = found[0]
+                try:
                     self.ser = serial.Serial(self.port, BAUD, timeout=0.2)
                 except serial.SerialException:
                     pass

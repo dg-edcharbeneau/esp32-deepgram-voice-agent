@@ -15,8 +15,10 @@
  * and with CONFIG_AUDIO_RECORD_AEC, two more:
  *   ref  -- the echo-reference lane (ES7210 MIC3), what the canceller is told
  *           the speaker played.
- *   aec  -- the microphone after the canceller, before the denoiser and the
- *           uplink gate: with raw beside it, the ERLE (host/erle.py).
+ *   aec  -- the canceller's own output, before the denoiser and the uplink
+ *           gate: with raw beside it, the ERLE (host/erle.py). Recorded even
+ *           while CONFIG_AEC_IDLE_PASSTHROUGH sends the raw microphone
+ *           downstream instead, so sent and aec differ then.
  * Plus a flag per block: was playback active, and was the block sent.
  *
  * WHY PSRAM AND AFTERWARDS

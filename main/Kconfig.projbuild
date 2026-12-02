@@ -544,6 +544,27 @@ menu "Deepgram Agent Device"
         default 1 if AEC_NLP_AGGR
         default 2 if AEC_NLP_VERYAGGR
 
+    config AEC_IDLE_PASSTHROUGH
+        bool "Send the raw microphone while the speaker is silent"
+        depends on AEC_ENABLE
+        default y
+        help
+            The canceller only helps while the speaker plays, and it is not
+            harmless when it does not. Measured on the S3 on 2026-11-30: a
+            question asked about 2 s after a reply, with no echo left to cancel,
+            replayed to Flux as "How many days are there in Aleutia?" from the
+            raw microphone and "Holidays are there in Alethia." from the
+            canceller's output.
+
+            With this on, once nothing has played for 300 ms and the reference
+            lane has been quiet for 192 ms, the raw microphone goes downstream
+            instead. The canceller still processes every block, so it stays
+            converged for the next reply, and nothing changes during playback.
+            The recorder and the mic-peak log's out= keep showing the
+            canceller's own output.
+
+            Off sends the canceller's output on every block, for A/B runs.
+
     config AEC_BENCH_FAIL
         bool "Bench: boot as if the echo canceller failed to start"
         depends on AEC_ENABLE

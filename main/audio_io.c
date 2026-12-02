@@ -266,6 +266,18 @@ static volatile uint32_t s_vad_suppressed; /* blocks dropped, for telemetry */
 #define AEC_WARMUP_REF_PEAK 500
 static uint32_t s_aec_warm;
 
+#if CONFIG_AEC_IDLE_PASSTHROUGH
+/*
+ * CONFIG_AEC_IDLE_PASSTHROUGH: how quiet the reference lane must be, and for how
+ * long, before the raw microphone goes downstream. The lane idles at 2-3 counts
+ * and reads hundreds to thousands under the agent's voice on both boards, so 50
+ * sits well clear of each. Three blocks is 192 ms, on top of PLAYBACK_TAIL_MS.
+ */
+#define AEC_IDLE_REF_PEAK   50
+#define AEC_IDLE_REF_BLOCKS 3
+static uint32_t s_ref_quiet;   /* capture task only */
+#endif
+
 static aec_handle_t *s_aec;
 static int16_t *s_aec_ref;   /* lane 0, the echo reference */
 static int16_t *s_aec_out;   /* cancelled microphone */
@@ -1357,21 +1369,58 @@ static void capture_task(void *arg)
                  off += (size_t)s_aec_chunk) {
                 aec_process(s_aec, mono + off, s_aec_ref + off, s_aec_out + off);
             }
-            memcpy(mono, s_aec_out, CAPTURE_FRAMES * sizeof(int16_t));
             /* Debug recording (CONFIG_AUDIO_RECORD_AEC): the reference and the
-             * cancelled microphone, here because the denoiser and the uplink
-             * gate below both change what an ERLE would measure. */
-            audio_rec_aec(s_aec_ref, mono);
+             * canceller's own output -- not whichever of it and the raw
+             * microphone goes downstream -- so an ERLE stays measurable. */
+            audio_rec_aec(s_aec_ref, s_aec_out);
+
+#if CONFIG_AEC_IDLE_PASSTHROUGH
+            /*
+             * RAW MICROPHONE WHILE THE SPEAKER IS SILENT.
+             *
+             * The canceller only helps while the speaker plays, and it is not
+             * harmless when it does not. Measured on the S3 on 2026-11-30: a
+             * question asked about 2 s after a reply, with no echo left to
+             * cancel, replayed to Flux as "How many days are there in Aleutia?"
+             * from the raw microphone and "Holidays are there in Alethia." from
+             * the canceller's output, in two runs out of two.
+             *
+             * So once nothing has played for PLAYBACK_TAIL_MS AND the reference
+             * lane itself has been quiet for AEC_IDLE_REF_BLOCKS, the raw
+             * downmix stays in `mono`. The reference test is not redundant: the
+             * Echo game's tones and anything else that bypasses the playback
+             * ring still drive the speaker, and the reference sees all of it.
+             * The canceller has already processed this block above, so it stays
+             * converged for the next reply. During playback nothing changes.
+             */
+            if (peak_ref < AEC_IDLE_REF_PEAK) {
+                if (s_ref_quiet < AEC_IDLE_REF_BLOCKS) {
+                    s_ref_quiet++;
+                }
+            } else {
+                s_ref_quiet = 0;
+            }
+            const bool passthrough = s_ref_quiet >= AEC_IDLE_REF_BLOCKS &&
+                                     !audio_io_playback_active();
+#else
+            const bool passthrough = false;
+#endif
+            if (!passthrough) {
+                memcpy(mono, s_aec_out, CAPTURE_FRAMES * sizeof(int16_t));
+            }
 
             /* POST-AEC, and that is the point of computing it here rather than in
              * the loop above. The previous attempt reported "mic peak 28-34
              * against 25,102 uncancelled" as evidence the canceller worked; that
              * line was computed in the downmix loop, upstream of aec_process(),
-             * and had always been showing the uncancelled microphone. */
+             * and had always been showing the uncancelled microphone. Read from
+             * s_aec_out, not `mono`, so out= stays the canceller's output even
+             * while the raw microphone is going downstream. */
 #if CONFIG_MIC_LEVEL_LOG
             if (want_level_log) {
                 for (size_t i = 0; i < CAPTURE_FRAMES; i++) {
-                    int32_t a = (mono[i] < 0) ? -(int32_t)mono[i] : (int32_t)mono[i];
+                    int32_t a = (s_aec_out[i] < 0) ? -(int32_t)s_aec_out[i]
+                                                   : (int32_t)s_aec_out[i];
                     if (a > peak_post) peak_post = a;
                 }
             }
