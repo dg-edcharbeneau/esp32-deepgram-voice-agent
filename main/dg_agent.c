@@ -27,6 +27,7 @@
 #include "dg_agent.h"
 #include "faces.h"
 #include "history_store.h"
+#include "mulaw.h"
 #include "orb_colors.h"
 #include "net_probe.h"
 #include "wifi_wedge.h"
@@ -96,7 +97,9 @@ static const char *TAG = "dg_agent";
  * so a congested socket costs one frame and 150 ms, while a frame that has
  * started going out still gets the full deadline to finish.
  *
- * The better structure is still to move the send off the capture task entirely.
+ * The send has since moved off the capture task entirely: audio_send_task()
+ * owns it, so a congested socket now stalls the uplink task, never the
+ * microphone. See the note on the uplink queue below.
  */
 #define AUDIO_SEND_TIMEOUT SEND_TIMEOUT
 
@@ -126,20 +129,31 @@ static volatile bool s_suppress_state;
  * dg_agent_stop() can assert before it touches the client -- which is the
  * property that was missing, and the reason this is worth the extra task.
  *
- * Four frames of slack. Each is 80 ms, so this is 320 ms -- enough to ride out a
- * retransmission burst, short enough that what finally goes out is still worth
- * hearing. Overflowing drops the NEWEST frame rather than growing a backlog of
+ * Four frames of slack. Each is one capture block, 64 ms with the canceller on
+ * (80 ms without), so this is 256 ms -- enough to ride out a retransmission
+ * burst, short enough that what finally goes out is still worth hearing. Overflowing drops the NEWEST frame rather than growing a backlog of
  * stale speech, which is the same trade transport_ws.c's LOCAL PATCH 2 already
  * makes one layer down: drop a frame, never a session.
  */
 #define AUDIO_QUEUE_FRAMES 4
-/* From audio_io.h, not a literal repeated here: the queue is sized in whole
- * capture chunks, so the two must agree by construction. */
+/*
+ * From audio_io.h, not a literal repeated here: the queue is sized in whole
+ * capture chunks, so the two must agree by construction.
+ *
+ * Sized for what the wire carries, so mu-law keeps the same four frames of time
+ * in half the bytes rather than doubling the backlog a stall can build.
+ */
+#if CONFIG_AUDIO_UPLINK_MULAW
+#define UPLINK_ENCODING    "mulaw"
+#define AUDIO_FRAME_BYTES  AUDIO_IO_CAPTURE_FRAMES      /* one byte a sample */
+#else
+#define UPLINK_ENCODING    DG_AUDIO_ENCODING
 #define AUDIO_FRAME_BYTES  AUDIO_IO_CAPTURE_BYTES
+#endif
 #define AUDIO_QUEUE_BYTES  (AUDIO_QUEUE_FRAMES * (AUDIO_FRAME_BYTES + 16))
 
-/* PSRAM: it is 10 kB that nothing touches from an ISR, and internal RAM is what
- * runs out first on this board once the display is up. */
+/* PSRAM: it is 8 kB (4 kB with mu-law) that nothing touches from an ISR, and
+ * internal RAM is what runs out first on this board once the display is up. */
 static RingbufHandle_t s_audio_rb;
 static TaskHandle_t s_send_task;
 /*
@@ -176,6 +190,15 @@ static volatile bool s_sending_ka;
  * guarding a call that must not be made at all. See dg_agent_stop().
  */
 static volatile uint32_t s_audio_dropped;
+/*
+ * Frames the uplink task offered that never reached the transport: send_bin
+ * returns -1 for a client-lock timeout or a connection already gone, and that
+ * return used to be thrown away, so the loss showed in neither counter. Its own
+ * variable because s_audio_dropped is written by the capture task and this by
+ * audio_send_task -- one writer each -- and dg_agent_audio_dropped() returns
+ * the sum.
+ */
+static volatile uint32_t s_send_failed;
 
 /* Reassembly buffer for JSON messages split across several DATA events. */
 static char *s_json;
@@ -546,6 +569,27 @@ static void schedule_reload(void)
     if (s_reload_backstop != NULL) {
         esp_timer_stop(s_reload_backstop);
         esp_timer_start_once(s_reload_backstop, RELOAD_BACKSTOP_MS * 1000);
+    }
+}
+
+/* The duplex the prompt in force describes: written by send_settings(), read by
+ * on_duplex_change() on whichever task changed the volume. */
+static volatile bool s_prompt_full_duplex;
+
+/*
+ * A volume change flipped audio_io_full_duplex() mid-session, which only a
+ * CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME under 100 makes possible. The microphone
+ * has already followed; the prompt has not, and UpdatePrompt only appends, so
+ * the session reopens once the agent finishes its sentence and the next
+ * Settings carries the matching duplex block. xiaozhi-esp32 does the same when
+ * its AEC mode changes: it closes the session. Runs on the LVGL or WebSocket
+ * task, and schedule_reload() is only a flag and a timer.
+ */
+static void on_duplex_change(bool full_duplex)
+{
+    if (s_ready && full_duplex != s_prompt_full_duplex) {
+        ESP_LOGI(TAG, "EVT duplex changed mid-session -> reload so the prompt matches");
+        schedule_reload();
     }
 }
 
@@ -2092,6 +2136,9 @@ static void handle_function_call(const cJSON *root)
              * No reload: volume is a codec register, not a Settings field, so
              * it is already in effect -- the agent's confirmation is itself
              * spoken at the new level. Phrased as done, not as about to happen.
+             * The one exception, a level that crosses
+             * CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME, reaches on_duplex_change()
+             * through audio_io.
              */
             if (now == before && delta > 0) {
                 snprintf(content, sizeof(content),
@@ -2522,7 +2569,7 @@ static esp_err_t send_settings(void)
 
     cJSON *audio = cJSON_AddObjectToObject(root, "audio");
     cJSON *input = cJSON_AddObjectToObject(audio, "input");
-    cJSON_AddStringToObject(input, "encoding", DG_AUDIO_ENCODING);
+    cJSON_AddStringToObject(input, "encoding", UPLINK_ENCODING);
     cJSON_AddNumberToObject(input, "sample_rate", DG_AUDIO_SAMPLE_RATE);
     cJSON *output = cJSON_AddObjectToObject(audio, "output");
     cJSON_AddStringToObject(output, "encoding", DG_AUDIO_ENCODING);
@@ -2563,7 +2610,11 @@ static esp_err_t send_settings(void)
     agent_prompt_ctx_t pctx = {
         .notes = (s_history_count > 0) ? (alarm ? NOTE_RESUME NOTE_ALARM : NOTE_RESUME)
                                        : (alarm ? NOTE_ALARM + 1 : NULL), /* +1: its leading space */
+        /* The test the microphone gate uses, read now: this Settings goes out on
+         * every connect, so each session describes the device as it is. */
+        .full_duplex = audio_io_full_duplex(),
     };
+    s_prompt_full_duplex = pctx.full_duplex;
     char *prompt = agent_prompt_build(&pctx);
     if (prompt != NULL) {
         cJSON_AddStringToObject(think, "prompt", prompt);
@@ -3075,7 +3126,10 @@ static void handle_json(const char *json, int len)
         static uint32_t sessions;
         /* Numbered: the greeting is spoken once per session, so a greeting you
          * did not ask for always has a new number in front of it. */
-        ESP_LOGI(TAG, "SettingsApplied -- session #%" PRIu32 " is live", ++sessions);
+        /* The uplink's encoding too: this is the line that proves the server
+         * took it, which matters while mu-law is on trial. */
+        ESP_LOGI(TAG, "SettingsApplied -- session #%" PRIu32 " is live, uplink " UPLINK_ENCODING,
+                 ++sessions);
         /* The session this records turns for is now the one that was told
          * nothing. Anything said before here belonged to the conversation the
          * user asked to forget. */
@@ -3505,8 +3559,12 @@ static void audio_send_task(void *arg)
              * would leave the clock stale for the whole time it was blocked.
              */
             s_last_audio_ms = (uint32_t)(esp_timer_get_time() / 1000);
-            (void)esp_websocket_client_send_bin(s_client, (const char *)frame,
-                                                (int)len, AUDIO_SEND_TIMEOUT);
+            if (esp_websocket_client_send_bin(s_client, (const char *)frame,
+                                              (int)len, AUDIO_SEND_TIMEOUT) < 0) {
+                /* Never reached the transport, so LOCAL PATCH 2's count did
+                 * not see it either; see s_send_failed. */
+                s_send_failed++;
+            }
 
             /*
              * Stack headroom, reported once with real history behind it.
@@ -3671,6 +3729,7 @@ esp_err_t dg_agent_init(const dg_agent_callbacks_t *callbacks)
     if (callbacks != NULL) {
         s_cb = *callbacks;
     }
+    audio_io_set_duplex_callback(on_duplex_change);
 
     s_json = malloc(JSON_REASSEMBLY_MAX);
     if (s_json == NULL) {
@@ -3836,7 +3895,7 @@ esp_err_t dg_agent_init(const dg_agent_callbacks_t *callbacks)
      * and must not share a core with the task feeding it.
      *
      * 4096 rather than the keepalive's 3072 because this runs send_bin down
-     * through mbedtls 12.5 times a second rather than once every five seconds --
+     * through mbedtls 15.6 times a second rather than once every five seconds --
      * the same depth, far more often, so the margin is worth 1 kB.
      */
     s_audio_rb = xRingbufferCreateWithCaps(AUDIO_QUEUE_BYTES, RINGBUF_TYPE_NOSPLIT,
@@ -4043,24 +4102,37 @@ esp_err_t dg_agent_send_audio(const void *pcm, size_t len)
 
     /*
      * NON-BLOCKING, AND THAT IS THE ENTIRE POINT. This runs on the capture task,
-     * which also drives the display tap and must come back for the next 80 ms
+     * which also drives the display tap and must come back for the next 64 ms
      * chunk whatever the network is doing. A zero wait means a congested uplink
      * costs one frame here instead of stalling the task that owns the microphone
      * -- and, more importantly, means this task never holds the client lock that
      * dg_agent_stop() needs.
      */
+#if CONFIG_AUDIO_UPLINK_MULAW
+    /* Encoded straight into the queue's slot: no buffer of its own to take
+     * from internal RAM, and nothing copied twice. */
+    const size_t n = len / sizeof(int16_t);
+    void *slot = NULL;
+    if (xRingbufferSendAcquire(s_audio_rb, &slot, n, 0) != pdTRUE) {
+        s_audio_dropped++;
+        return ESP_ERR_TIMEOUT;
+    }
+    mulaw_encode(slot, pcm, n);
+    xRingbufferSendComplete(s_audio_rb, slot);
+#else
     if (xRingbufferSend(s_audio_rb, pcm, len, 0) != pdTRUE) {
-        /* Counted rather than logged: at 12.5 frames/s a log line per drop is
+        /* Counted rather than logged: at 15.6 frames/s a log line per drop is
          * its own denial of service, and the count rides the TLM line. */
         s_audio_dropped++;
         return ESP_ERR_TIMEOUT;
     }
+#endif
     return ESP_OK;
 }
 
 uint32_t dg_agent_audio_dropped(void)
 {
-    return s_audio_dropped;
+    return s_audio_dropped + s_send_failed;
 }
 
 uint32_t dg_agent_transport_dropped(void)

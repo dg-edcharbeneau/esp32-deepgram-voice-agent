@@ -30,7 +30,16 @@ typedef enum {
 
 static int16_t *s_raw;    /* PSRAM, s_cap blocks of s_frames samples */
 static int16_t *s_sent;
+/* The two lanes CONFIG_AUDIO_RECORD_AEC adds, same shape; NULL without it. */
+static int16_t *s_ref_plane;
+static int16_t *s_aec_plane;
 static uint8_t *s_flags;
+
+#if CONFIG_AUDIO_RECORD_AEC
+#define REC_LANES 4
+#else
+#define REC_LANES 2
+#endif
 static size_t s_frames;
 static int s_cap;
 
@@ -95,6 +104,11 @@ void audio_rec_raw(const int16_t *mono, bool playback)
     const int slot = s_n;
     memcpy(s_raw + (size_t)slot * s_frames, mono, s_frames * sizeof(int16_t));
     memset(s_sent + (size_t)slot * s_frames, 0, s_frames * sizeof(int16_t));
+    if (s_ref_plane != NULL) {
+        /* Silence unless the canceller runs this block and fills them. */
+        memset(s_ref_plane + (size_t)slot * s_frames, 0, s_frames * sizeof(int16_t));
+        memset(s_aec_plane + (size_t)slot * s_frames, 0, s_frames * sizeof(int16_t));
+    }
     s_flags[slot] = playback ? FLAG_PLAYBACK : 0;
     s_cur = slot;
     s_n = slot + 1;
@@ -107,6 +121,15 @@ void audio_rec_sent(const int16_t *mono)
     }
     memcpy(s_sent + (size_t)s_cur * s_frames, mono, s_frames * sizeof(int16_t));
     s_flags[s_cur] |= FLAG_SENT;
+}
+
+void audio_rec_aec(const int16_t *ref, const int16_t *aec)
+{
+    if (s_cur < 0 || s_ref_plane == NULL) {
+        return;
+    }
+    memcpy(s_ref_plane + (size_t)s_cur * s_frames, ref, s_frames * sizeof(int16_t));
+    memcpy(s_aec_plane + (size_t)s_cur * s_frames, aec, s_frames * sizeof(int16_t));
 }
 
 /*
@@ -123,7 +146,9 @@ static void dump_task(void *arg)
     const size_t b64 = 4 * ((bytes + 2) / 3) + 1;
     char *a = heap_caps_malloc(b64, MALLOC_CAP_SPIRAM);
     char *b = heap_caps_malloc(b64, MALLOC_CAP_SPIRAM);
-    if (a == NULL || b == NULL) {
+    char *c = (REC_LANES == 4) ? heap_caps_malloc(b64, MALLOC_CAP_SPIRAM) : NULL;
+    char *d = (REC_LANES == 4) ? heap_caps_malloc(b64, MALLOC_CAP_SPIRAM) : NULL;
+    if (a == NULL || b == NULL || (REC_LANES == 4 && (c == NULL || d == NULL))) {
         ESP_LOGE(TAG, "no memory to dump with; recording disabled");
         vTaskDelete(NULL);
     }
@@ -133,14 +158,26 @@ static void dump_task(void *arg)
         if (s_state != REC_DONE) {
             continue;
         }
+        /*
+         * A recording that FILLS stops mid-session, and printing it then puts
+         * megabytes of console traffic beside the live audio path -- the
+         * disturbance the header says this design avoids. So a full recording
+         * waits here, buffers held, until the session closes.
+         */
+        while (s_capture_on) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
         int64_t welcome_us = 0;
         const char *rid = dg_agent_request_id(&welcome_us);
         const int n = s_n;
         ESP_LOGI(TAG, "dumping %d blocks (%.1f s) for request_id=%s", n,
                  n * (double)s_frames / 16000.0, rid);
+        /* lanes= goes LAST on the line, so a parser written for the two-lane
+         * header still matches it. */
         printf("\nREC begin rid=%s blocks=%d frames=%u rate=16000 start_us=%lld "
-               "welcome_us=%lld\n",
-               rid, n, (unsigned)s_frames, (long long)s_start_us, (long long)welcome_us);
+               "welcome_us=%lld lanes=%d\n",
+               rid, n, (unsigned)s_frames, (long long)s_start_us, (long long)welcome_us,
+               REC_LANES);
         for (int i = 0; i < n; i++) {
             size_t la = 0, lb = 0;
             mbedtls_base64_encode((unsigned char *)a, b64, &la,
@@ -149,7 +186,20 @@ static void dump_task(void *arg)
                                   (const unsigned char *)(s_sent + (size_t)i * s_frames), bytes);
             a[la] = '\0';
             b[lb] = '\0';
-            printf("REC %d %u %s %s\n", i, (unsigned)s_flags[i], a, b);
+            if (REC_LANES == 4) {
+                size_t lc = 0, ld = 0;
+                mbedtls_base64_encode((unsigned char *)c, b64, &lc,
+                                      (const unsigned char *)(s_ref_plane + (size_t)i * s_frames),
+                                      bytes);
+                mbedtls_base64_encode((unsigned char *)d, b64, &ld,
+                                      (const unsigned char *)(s_aec_plane + (size_t)i * s_frames),
+                                      bytes);
+                c[lc] = '\0';
+                d[ld] = '\0';
+                printf("REC %d %u %s %s %s %s\n", i, (unsigned)s_flags[i], a, b, c, d);
+            } else {
+                printf("REC %d %u %s %s\n", i, (unsigned)s_flags[i], a, b);
+            }
             vTaskDelay(pdMS_TO_TICKS(2));
         }
         printf("REC end blocks=%d\n", n);
@@ -173,14 +223,21 @@ void audio_rec_init(size_t frames_per_block)
     const size_t plane = (size_t)s_cap * s_frames * sizeof(int16_t);
     s_raw = heap_caps_malloc(plane, MALLOC_CAP_SPIRAM);
     s_sent = heap_caps_malloc(plane, MALLOC_CAP_SPIRAM);
+#if CONFIG_AUDIO_RECORD_AEC
+    s_ref_plane = heap_caps_malloc(plane, MALLOC_CAP_SPIRAM);
+    s_aec_plane = heap_caps_malloc(plane, MALLOC_CAP_SPIRAM);
+#endif
     s_flags = heap_caps_malloc((size_t)s_cap, MALLOC_CAP_SPIRAM);
-    if (s_raw == NULL || s_sent == NULL || s_flags == NULL) {
+    if (s_raw == NULL || s_sent == NULL || s_flags == NULL ||
+        (REC_LANES == 4 && (s_ref_plane == NULL || s_aec_plane == NULL))) {
         ESP_LOGE(TAG, "no PSRAM for %d s of recording (%u B); disabled",
-                 CONFIG_AUDIO_RECORD_SECONDS, (unsigned)(2 * plane));
+                 CONFIG_AUDIO_RECORD_SECONDS, (unsigned)(REC_LANES * plane));
         free(s_raw);
         free(s_sent);
+        free(s_ref_plane);
+        free(s_aec_plane);
         free(s_flags);
-        s_raw = s_sent = NULL;
+        s_raw = s_sent = s_ref_plane = s_aec_plane = NULL;
         s_flags = NULL;
         return;
     }
@@ -191,9 +248,9 @@ void audio_rec_init(size_t frames_per_block)
         s_state = REC_DONE;   /* never arms */
         return;
     }
-    ESP_LOGW(TAG, "RECORDING ENABLED: each session's first %d s of microphone audio "
-                  "(%u B PSRAM), dumped to the console when it ends",
-             CONFIG_AUDIO_RECORD_SECONDS, (unsigned)(2 * plane));
+    ESP_LOGW(TAG, "RECORDING ENABLED: each session's first %d s of microphone audio, "
+                  "%d lanes (%u B PSRAM), dumped to the console when it ends",
+             CONFIG_AUDIO_RECORD_SECONDS, REC_LANES, (unsigned)(REC_LANES * plane));
 }
 
 #else /* !CONFIG_AUDIO_RECORD */
@@ -206,5 +263,10 @@ void audio_rec_raw(const int16_t *mono, bool playback)
     (void)playback;
 }
 void audio_rec_sent(const int16_t *mono) { (void)mono; }
+void audio_rec_aec(const int16_t *ref, const int16_t *aec)
+{
+    (void)ref;
+    (void)aec;
+}
 
 #endif

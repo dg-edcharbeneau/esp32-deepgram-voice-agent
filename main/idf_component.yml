@@ -49,6 +49,6 @@ dependencies:
   espressif/esp-dsp: "1.8.0"
   # Echo cancellation. NOT the AFE -- a4fa137 measured the AFE at ~70 kB of
   # internal RAM and it does not fit; the STANDALONE AEC (esp_aec.h) is a
-  # different object with a different price. Compiled in always, but only
-  # instantiated under CONFIG_AEC_ENABLE, which is default off.
+  # different object with a different price. Compiled in always, and
+  # instantiated under CONFIG_AEC_ENABLE, which is on by default.
   espressif/esp-sr: "^2.1.0"

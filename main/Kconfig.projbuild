@@ -105,26 +105,71 @@ menu "Deepgram Agent Device"
             How long silence may run before a turn is force-ended. 0 omits the
             field and uses the server default.
 
+    config AUDIO_UPLINK_MULAW
+        bool "Send the microphone to Deepgram as 8-bit mu-law"
+        default n
+        help
+            Halves the uplink: G.711 mu-law at 16 kHz is 16 kB/s, against
+            32 kB/s of linear16. Settings asks for input encoding "mulaw", and
+            each capture block is encoded straight into the uplink queue, one
+            byte a sample (main/mulaw.h). The agent's replies still arrive as
+            linear16, and the recorder's "sent" lane still holds the PCM from
+            before the encoding.
+
+            The Voice Agent API takes no other compressed input: its Settings
+            refuse opus, ogg-opus, flac and amr-wb (checked 2026-12-01 with
+            host/agent_probe.py opus). Its mulaw mode had Flux hear six clean
+            questions word for word, as with linear16.
+
+            Off because it costs recognition on this board. Measured
+            2026-12-01 at volume 70, mic 18 dB: it made the gate-off uplink
+            safe (largest free internal block 14,848 B at its lowest, against
+            1,792 B with linear16; 5 uplink drops against 83). But near-end
+            speech reaches the uplink at only -38 to -34 dBFS peaks: 90% of
+            its samples land in mu-law's lowest segment, in steps of 8 counts
+            against an RMS near 90. Replaying 18 recorded utterances to Flux
+            both ways changed 6 transcripts: 2 right to wrong, none wrong to
+            right.
+
     config AUDIO_RECORD
         bool "Record each session's microphone audio for debugging"
         depends on AEC_ENABLE
         default n
         help
             DEBUG ONLY. Records the first AUDIO_RECORD_SECONDS of every session
-            into PSRAM -- two channels, the raw microphone before echo
-            cancellation and exactly what was sent to Deepgram -- and prints it
-            to the console as base64 once the session ends.
+            into PSRAM -- the raw microphone before echo cancellation and
+            exactly what was sent to Deepgram, plus two more channels with
+            AUDIO_RECORD_AEC -- and prints it to the console as base64 once the
+            session ends.
             host/rec2wav.py turns a capture of that log into a WAV labelled
             with the session's request_id, aligned to the server's
             "seconds into call".
 
-            Costs ~2 kB x 2 of PSRAM per second recorded, a memcpy per 64 ms
-            block on the capture task, and a few seconds of console traffic
-            after each session. It records the room: do not leave it on.
+            Costs ~2 kB of PSRAM per channel per second recorded, a memcpy per
+            64 ms block on the capture task, and a few seconds of console
+            traffic after each session. It records the room: do not leave it
+            on.
+
+    config AUDIO_RECORD_AEC
+        bool "Also record the echo reference and the cancelled signal"
+        depends on AUDIO_RECORD
+        default y
+        help
+            Adds two channels: the echo-reference lane (ES7210 MIC3) and the
+            microphone after the canceller but before the denoiser and the
+            uplink gate. With the raw microphone beside them, host/erle.py
+            computes ERLE from energy over whole replies instead of reading it
+            off the mic-peak log line -- the job xiaozhi-esp32's AudioDebugger
+            does by streaming the microphone and reference to a PC.
+
+            Doubles the PSRAM per second recorded, so AUDIO_RECORD_SECONDS
+            defaults to 30 with it on: the same ~3.8 MB as 60 s of two
+            channels.
 
     config AUDIO_RECORD_SECONDS
         int "Seconds of each session to record"
         depends on AUDIO_RECORD
+        default 30 if AUDIO_RECORD_AEC
         default 60
         range 5 120
 
@@ -174,8 +219,12 @@ menu "Deepgram Agent Device"
             Spoken-safe, like everything else the device says -- no markdown, no
             brackets, and no dashes, which are read out. "..." is the pause.
 
-            SHORT IS NOT A STYLE CHOICE HERE. There is no barge-in on this board,
-            so every second of greeting is a second the listener cannot interrupt.
+            SHORT IS NOT A STYLE CHOICE HERE. After a boot the greeting is the
+            first thing the echo canceller hears, and until it has heard about a
+            second of the agent, the microphone is held back during playback
+            (the convergence gate, docs/audio-path.md). So the start of the
+            first greeting cannot be interrupted by voice, and in half duplex
+            no greeting can be.
 
             Sent only when there is no history to replay, so a session reopened by
             a voice change does not greet again.
@@ -254,10 +303,12 @@ menu "Deepgram Agent Device"
               30 dB  31% of mic blocks clipped during replies, the canceller let
                      the echo through, and the device heard itself read the time
                      and answered it.
-              18 dB  no clipping; residual echo under 100 in quiet passages
-                     (it crosses 400 in loud ones -- see AEC_UPLINK_VAD_PEAK);
-                     interruptions
-                     detected reliably.
+              18 dB  no clipping seen; residual echo under 100 in quiet
+                     passages (it crosses 400 in loud ones -- see
+                     AEC_UPLINK_VAD_PEAK); interruptions detected reliably.
+            Not quite clean, measured again 2026-12-01 with the recorder's raw
+            lane: at volume 70 both microphones hit full scale 284-457 times in
+            each long reply. Brief, against 24 dB's pinned microphone.
             spec_analyzer_radial uses 24 dB, which is right for a device that
             never listens while it plays. Lowering this needs AEC_UPLINK_VAD_PEAK
             lowered with it: see there.
@@ -342,9 +393,11 @@ menu "Deepgram Agent Device"
             Measured on this board, full duplex holds at every volume: 22.4 dB
             mean ERLE at volume 70 and 23.2 dB at 100, barge-in firing at both.
 
-            The prompt follows this symbol -- full-duplex.md when it is off,
-            half-duplex.md when it is on -- so the model is never told it can be
-            talked over by a build that gates the microphone.
+            The prompt follows the same runtime test the microphone does,
+            audio_io_full_duplex(): half-duplex.md whenever this is on, the
+            canceller failed to start, or the volume is above
+            AEC_FULL_DUPLEX_MAX_VOLUME. So the model is never told it can be
+            talked over by a device that gates the microphone.
 
 
     config AEC_FULL_DUPLEX_MAX_VOLUME
@@ -386,9 +439,10 @@ menu "Deepgram Agent Device"
             a floor event.
 
             Below the threshold nothing here runs. Set it lower and the
-            half-duplex gate returns above that volume, at which point the
-            device cannot be interrupted while the build-time prompt still tells
-            the user it can. That mismatch is why this is not on by default.
+            half-duplex gate returns above that volume. A volume change that
+            crosses it reopens the session once the agent finishes its sentence,
+            so the new prompt tells the user to tap rather than talk over it.
+            That reconnect, mid-conversation, is the cost of turning this on.
 
     config AEC_UPLINK_VAD
         bool "Only stream the microphone upstream while the agent speaks if someone is talking"
@@ -414,13 +468,20 @@ menu "Deepgram Agent Device"
             cannot help. Sending less can.
 
             So while the agent is speaking, only forward blocks whose POST-AEC
-            level clears AEC_UPLINK_VAD_PEAK. With the room quiet the residual
-            echo is a few tens of counts and nothing is sent; when someone talks
-            over the agent the cancelled signal jumps by an order of magnitude
-            and the uplink opens. Normal listening, with the speaker idle, is
-            completely unaffected -- this only ever applies during playback.
+            level clears AEC_UPLINK_VAD_PEAK. In the reply's quiet passages the
+            residual echo stays under 100 and nothing is sent. In loud ones it
+            crosses the threshold too, so the uplink is open for most of a reply
+            (see AEC_UPLINK_VAD_PEAK): this cuts bandwidth, it does not detect
+            echo. Normal listening, with the speaker idle, is completely
+            unaffected -- this only ever applies during playback.
 
             The display tap is NOT gated by this: the orb keeps drawing the room.
+
+            Sending fewer bytes with this off was measured on 2026-12-01:
+            AUDIO_UPLINK_MULAW kept the largest free internal block at 14,848 B
+            where linear16 took it to 1,792, beside the 1,630 B allocation
+            above. But mu-law costs recognition at this board's uplink level,
+            so this stays on.
 
     config AEC_UPLINK_VAD_PEAK
         int "Post-AEC peak that counts as speech during playback"
@@ -521,6 +582,40 @@ menu "Deepgram Agent Device"
         default 0 if AEC_NLP_NORMAL
         default 1 if AEC_NLP_AGGR
         default 2 if AEC_NLP_VERYAGGR
+
+    config AEC_IDLE_PASSTHROUGH
+        bool "Send the raw microphone while the speaker is silent"
+        depends on AEC_ENABLE
+        default y
+        help
+            The canceller only helps while the speaker plays, and it is not
+            harmless when it does not. Measured on the S3 on 2026-11-30: a
+            question asked about 2 s after a reply, with no echo left to cancel,
+            replayed to Flux as "How many days are there in Aleutia?" from the
+            raw microphone and "Holidays are there in Alethia." from the
+            canceller's output.
+
+            With this on, once nothing has played for 300 ms and the reference
+            lane has been quiet for 192 ms, the raw microphone goes downstream
+            instead. The canceller still processes every block, so it stays
+            converged for the next reply, and nothing changes during playback.
+            The recorder and the mic-peak log's out= keep showing the
+            canceller's own output.
+
+            Off sends the canceller's output on every block, for A/B runs.
+
+    config AEC_BENCH_FAIL
+        bool "Bench: boot as if the echo canceller failed to start"
+        depends on AEC_ENABLE
+        default n
+        help
+            BENCH TOOL. Leave this off for anything you intend to use.
+
+            Skips aec_create_from_config(), so the path a real failure takes
+            runs on purpose. The microphone is then dropped during playback and
+            every session's prompt describes half duplex, because both follow
+            audio_io_full_duplex(), which needs the canceller running. The boot
+            log says "EVT duplex half (canceller not running)".
 
     config MIC_NS_ENABLE
         bool "Microphone noise suppression"
@@ -631,9 +726,9 @@ menu "Deepgram Agent Device"
         default 60000
         range 0 600000
         help
-            The amplifier (GPIO46) draws current even into silence, and the
-            speaker is open for the device's whole life -- the codec stays
-            open because reopening it clicks. So only the amplifier is
+            The amplifier (GPIO46 on the S3) draws current even into silence,
+            and the speaker is open for the device's whole life -- the codec
+            stays open because reopening it clicks. So only the amplifier is
             switched: off once nothing has played for this long, back on
             before the next sound, with 20 ms for it to come up. If a click or
             a clipped first syllable is heard, raise this or set 0 to keep it
@@ -649,7 +744,8 @@ menu "Deepgram Agent Device"
             reply started inside that window. 60 s outlasts a conversation's
             pauses and still switches it off between sessions.
 
-            On battery only: on external power the amplifier stays on.
+            On battery only: on external power the amplifier stays on. That
+            means always on the P4, which has no battery.
 
     config AUDIO_CAPTURE_ALWAYS
         bool "Keep visualizing the microphone while the session is stopped"
@@ -663,8 +759,9 @@ menu "Deepgram Agent Device"
 
             Turning it on removes that gate, which is the only practical way to
             calibrate the microphone: with a live session, speaking makes the
-            agent answer, and the half-duplex mic gate then deafens the mic
-            for most of the measurement. In one acoustic session ten of twelve
+            agent answer, and its reply spoils most of the measurement: in half
+            duplex the mic gate deafens the mic, and in full duplex the mic
+            hears the agent. In one acoustic session ten of twelve
             recorded segments were the agent's own voice and only two were the
             microphone. With this on you can stop the session -- so nothing can
             talk back -- and still read microphone levels off the telemetry.

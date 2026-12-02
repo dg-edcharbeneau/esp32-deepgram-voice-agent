@@ -1,7 +1,9 @@
 #!/bin/sh
 # Print the assembled system prompt, no device involved.
 #
-#   ./prompt.sh                 the prompt as this build's sdkconfig would send it
+#   ./prompt.sh                 the prompt a full-duplex session sends (the default)
+#   ./prompt.sh --half          ... a half-duplex one: canceller not running, the
+#                               mic gate on, or the volume over its ceiling
 #   ./prompt.sh --resumed       what a session reopened by a voice change sends
 #   ./prompt.sh --spanish       ... with a Spanish voice, for the {{language}} line
 #
@@ -13,7 +15,7 @@ cd "$(dirname "$0")"
 ARGS=""
 for arg in "$@"; do
     case "$arg" in
-        --resumed|--spanish)  ARGS="$ARGS $arg" ;;
+        --resumed|--spanish|--half)  ARGS="$ARGS $arg" ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done

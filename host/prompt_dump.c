@@ -61,12 +61,17 @@ int main(int argc, char **argv)
     /* --resumed dumps what a session reopened by a voice change actually sends,
      * which is the one variant nobody remembers to check. */
     int resumed = 0;
+    /* Full duplex unless --half, because that is what the shipping device
+     * sends. --half is what it sends when the canceller is not running. */
+    int full_duplex = 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--resumed") == 0) {
             resumed = 1;
         } else if (strcmp(argv[i], "--spanish") == 0) {
             /* A non-English voice, to see the {{language}} line land. */
             s_voice = &s_carmen;
+        } else if (strcmp(argv[i], "--half") == 0) {
+            full_duplex = 0;
         }
     }
     agent_prompt_ctx_t ctx = {
@@ -75,6 +80,7 @@ int main(int argc, char **argv)
                            "a new one, so pick it up where it left off and do not "
                            "start over or greet them again."
                          : NULL,
+        .full_duplex = full_duplex,
     };
 
     char *prompt = agent_prompt_build(&ctx);

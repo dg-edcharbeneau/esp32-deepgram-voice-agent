@@ -35,6 +35,8 @@
  */
 #pragma once
 
+#include <stdbool.h>
+
 /* Per-session facts folded into the THIS SESSION block. All fields optional;
  * NULL everywhere gives the plain persona. */
 typedef struct {
@@ -42,6 +44,17 @@ typedef struct {
      * "You have been talking for a while already; this is the same
      * conversation." Appended verbatim, so no markdown and no brackets. */
     const char *notes;
+    /*
+     * Which duplex block goes in: full-duplex.md when true, half-duplex.md when
+     * false. dg_agent fills it from audio_io_full_duplex(), the test the
+     * microphone gate itself uses, at every session start.
+     *
+     * FALSE BY DEFAULT ON PURPOSE. A zeroed or NULL ctx describes half duplex,
+     * which is the safe wrong answer: a full-duplex device told to offer the tap
+     * still stops when tapped, while a half-duplex device told to "just talk"
+     * ignores the person doing exactly that.
+     */
+    bool full_duplex;
 } agent_prompt_ctx_t;
 
 /*

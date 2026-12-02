@@ -1768,7 +1768,8 @@ walk_skip:
                  " ifree=%u iblocks=%u"
                  " ialloc=%u bat=%d mv=%d chg=%d chgst=%d"
                  " rssi=%d bars=%d ch=%d clk=%d alm=%d panel=%d"
-                 " slp=%d bri=%d ps=%d vbus=%d ext=%d dir=%d di=%d drift=%d alate=%d wd=%d",
+                 " slp=%d bri=%d ps=%d vbus=%d ext=%d dir=%d di=%d drift=%d alate=%d wd=%d"
+                 " dx=%s",
                  (double)esp_timer_get_time() / 1000000.0,
                  t.face, t.face_changed ? "*" : "", t.behaviour, t.source,
                  !session_ctl_is_running() ? "stopped"
@@ -1837,6 +1838,9 @@ walk_skip:
                  bat_ok ? (int)bat.vbus : -1, (int)ext, bat_ok ? bat.dir : -1,
                  (int)ui_deep_idle(), clock_drift_ms_per_hour(), alarms_worst_late_ms(),
                  /* P4 wedge resets since power-on or a healthy half hour; see wifi_wedge.h */
-                 wifi_wedge_resets());
+                 wifi_wedge_resets(),
+                 /* Whether the mic stays open while the agent speaks, as both
+                  * the capture gate and the next session's prompt see it. */
+                 audio_io_full_duplex() ? "full" : "half");
     }
 }

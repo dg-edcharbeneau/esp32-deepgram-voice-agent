@@ -1,0 +1,14 @@
+# Fixed lines for host/voice_demo.py --questions, spoken by the Mac to the
+# board. Keep this set fixed so runs compare; add a new file rather than
+# editing this one.
+#
+# Mixed lengths on purpose. The short answers are the transcription reference;
+# the longer replies give the canceller playback to work on (host/erle.py) and
+# give self-interruptions a chance to show. The first two land inside a 30 s
+# CONFIG_AUDIO_RECORD window.
+What is the capital of Italy?
+Tell me three short sentences about the ocean.
+How many days are there in a leap year?
+Describe a thunderstorm in about four sentences.
+What is seven times eight?
+Tell me a short story about a lighthouse keeper, in about six sentences.

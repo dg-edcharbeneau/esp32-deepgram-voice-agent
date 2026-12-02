@@ -112,6 +112,8 @@ voice and a greeting, and the catalog text fits the buffers it is written into.
     DEEPGRAM_API_KEY=... python3 agent_probe.py matrix OUTDIR [lang ...]
     DEEPGRAM_API_KEY=... python3 agent_probe.py catalog OUTDIR
     DEEPGRAM_API_KEY=... python3 agent_probe.py bargein OUTDIR [lang ...]
+    DEEPGRAM_API_KEY=... python3 agent_probe.py opus OUTDIR [questions.txt]
+    DEEPGRAM_API_KEY=... python3 agent_probe.py mulaw OUTDIR [questions.txt]
 
 What the server will actually do, without a board, in the device's audio format.
 `update-speak` re-runs the [UpdateSpeak repro](../docs/notes/updatespeak.md) and
@@ -123,6 +125,16 @@ records what was heard and said. `catalog` synthesises every model id in
 `UserStartedSpeaking`, the event the device's barge-in depends on. Results from
 the last run are in
 [docs/notes/languages-probe.md](../docs/notes/languages-probe.md).
+
+`opus` and `mulaw` send each line of a questions file (default
+`questions/baseline.txt`) once as linear16 and once in the other encoding,
+compare what Flux heard, and run the barge-in test both ways. On 2026-12-01 the
+server refused Opus outright (`UNPARSABLE_CLIENT_MESSAGE`); `opus` is kept so
+that is one command to re-check. `mulaw` matched linear16 on all six clean
+lines. The board's own, much quieter audio did worse, so the firmware's
+`CONFIG_AUDIO_UPLINK_MULAW` is off by default (see its help). `./mulaw.sh`
+checks the firmware's encoder against every 16-bit input, and against this
+script's, byte for byte.
 
 ## The conversation store
 
@@ -207,19 +219,28 @@ isn't there.
 
 ## Recording a session, and replaying it into Flux
 
-Two tools for the audio path, both working from a build with
-`CONFIG_AUDIO_RECORD=y`, which prints each session's first 60 s to the console
-when the session ends.
+Three tools for the audio path, all working from a build with
+`CONFIG_AUDIO_RECORD=y`, which prints each session's first 30 s to the console
+when the session ends (60 s with `CONFIG_AUDIO_RECORD_AEC` off). The dump runs
+at about 60 kB/s, so capture for a minute and a half after the session ends.
 
     host/rec2wav.py capture.log [out.wav]
+    host/erle.py capture.log [--gate 200]
     host/flux_replay.py sent.wav [offset_s]
 
-`rec2wav.py` rebuilds a two-channel WAV from a captured serial log -- left the
-raw microphone before echo cancellation, right exactly what was sent to Deepgram,
-silence where the uplink VAD held a block back -- and prints a per-second
-timeline on the server's "seconds into call" clock, with the session's
-request_id. Lines are numbered on the device, so a block lost on the serial link
-is reported and written as silence rather than closing up the timeline.
+`rec2wav.py` rebuilds a WAV from a captured serial log -- the raw microphone
+before echo cancellation, exactly what was sent to Deepgram (silence where the
+uplink VAD held a block back), and with `CONFIG_AUDIO_RECORD_AEC` two more
+channels: the echo reference and the canceller's own output. It prints a
+per-second timeline on the server's "seconds into call" clock, with the
+session's request_id. Lines are numbered on the device, so a block lost on the
+serial link is reported and written as silence rather than closing up the
+timeline.
+
+`erle.py` reads a four-channel capture and gives, per reply, the echo return
+loss enhancement from energy (median and 10th percentile), how often the
+residual echo reaches the uplink gate, and clipping on the microphone and the
+reference. It assumes nobody talked over the agent.
 
 `flux_replay.py` streams a 16 kHz mono WAV -- the "sent" channel -- into Flux STT
 in real time and prints every turn event. It answers the one question the device
@@ -228,6 +249,23 @@ cannot: given exactly this audio, does Flux find a turn here? It needs the
 replayed audio to that key. In October it showed a 24 dB uplink with no
 detectable interruption in it, and an 18 dB one where Flux found a turn the live
 agent had not acted on.
+
+Flux gives the same text for the same file: 36 repeats of 36 matched in
+December. So replaying one recording's lanes, or one lane processed two ways,
+is a controlled comparison, and one pass per variant is enough. Score against
+what was said, though, not against each other: an utterance Flux is unsure of
+flips on any change at all, even a gain.
+
+## Asking the board fixed questions
+
+    host/voice_demo.sh --questions questions/baseline.txt [--json OUT] [--linger S]
+
+Speaks each line through the Mac's speaker once the board has gone quiet, and
+reports what the board heard, the reply latency, and any user speech reported
+during a reply (a self-interruption). `--json` keeps the results, and
+`--linger` keeps logging after the last line, for a recording's dump.
+`questions/baseline.txt` is the fixed set the December echo and uplink runs
+were compared on; add a new file rather than editing it.
 
 ## Talking the board through language changes
 

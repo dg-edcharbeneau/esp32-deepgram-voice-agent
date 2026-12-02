@@ -114,11 +114,15 @@ static esp_err_t i2s_bring_up(void)
     }
 
     /*
-     * STANDARD mode, not TDM, and that is the point of the whole approach: RX
-     * and TX share BCLK and WS in full duplex and must be configured
-     * identically, so putting the I2S peripheral itself into TDM would have to be
-     * done for playback too. Instead the ES7210 emits a 4x16-bit TDM frame and
-     * the S3 reads it as 2x32-bit standard I2S -- 64 bits either way.
+     * STANDARD mode, in both directions. RX and TX share BCLK and WS in full
+     * duplex, so their frames must be the same width: the ES7210 emits a
+     * 4x16-bit TDM frame, this reads it as 2x32-bit standard I2S, and playback
+     * goes out in the same two 32-bit slots -- 64 bits either way.
+     *
+     * The width is the constraint, not the mode. xiaozhi-esp32's fix for the
+     * M5Stack CoreS3 (71add18) keeps RX in TDM, four 16-bit slots, against
+     * two 32-bit standard TX slots. Reading RX as standard I2S is one way to
+     * match the width, not the only one.
      */
     const i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(22050),

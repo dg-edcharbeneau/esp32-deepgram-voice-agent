@@ -155,7 +155,8 @@ wrong-press tone.
 While someone is playing, the panel stays awake and the session's idle timeout is
 suspended. Two minutes after the last press both lapse: the session times out as
 usual, the panel sleeps 30 s later, and sleep closes Echo. Tones wake the
-speaker amplifier like any other sound, and it goes off 5 s after the last one.
+speaker amplifier like any other sound, and on battery it goes off 60 s after
+the last one.
 
 ## Kconfig
 

@@ -293,6 +293,28 @@ void audio_io_settings_persist(void);
 bool audio_io_playback_active(void);
 
 /*
+ * DUPLEX, DECIDED AT RUNTIME -- the shape xiaozhi-esp32 uses: its realtime
+ * listening mode applies only while its canceller runs.
+ *
+ * canceller_running() is true once the echo canceller exists: CONFIG_AEC_ENABLE,
+ * and aec_create_from_config() succeeded in audio_io_init(). It never changes
+ * after init.
+ *
+ * full_duplex() is whether the microphone stays open while the agent speaks: a
+ * full-duplex build, the canceller running, and the speaker at or under
+ * CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME. capture_task gates on exactly this, and
+ * dg_agent picks the duplex block of the prompt from it at every session start,
+ * so the microphone and the prompt cannot disagree. Safe from any task.
+ *
+ * The callback runs when a volume change flips full_duplex(), on whichever task
+ * changed the volume, so it must not block. One callback; NULL clears it.
+ */
+bool audio_io_canceller_running(void);
+bool audio_io_full_duplex(void);
+typedef void (*audio_io_duplex_cb_t)(bool full_duplex);
+void audio_io_set_duplex_callback(audio_io_duplex_cb_t cb);
+
+/*
  * Microphone gain at runtime (CONFIG_MIC_GAIN_TOOL). set() rounds to the
  * ES7210's 3 dB steps within 6..30, saves it, and returns what will apply; the
  * capture task applies it on its next block, with the echo-reference lane put

@@ -106,8 +106,8 @@ both codecs for that reason: opening one reconfigures the other.
 
 ```mermaid
 flowchart LR
-    mic(["ES7210 mic"]) -->|"I2S, 2ch"| cap["capture task<br/>prio 7, core 1<br/><i>1280 frames = 80 ms</i>"]
-    cap -->|"L+R averaged to mono"| gate{"capture<br/>enabled?"}
+    mic(["ES7210 mics<br/>+ echo reference"]) -->|"4-ch TDM"| cap["capture task<br/>prio 7, core 1<br/><i>1024 frames = 64 ms</i>"]
+    cap -->|"mics averaged, echo cancelled"| gate{"capture<br/>enabled?"}
     gate -->|yes| sink["mic_to_agent()"]
     gate -->|no| drop1(["dropped"])
     sink --> ws["dg_agent_send_audio()<br/><i>no-op until READY</i>"]
@@ -349,7 +349,7 @@ sequenceDiagram
     A-->>D: AgentAudioDone
 
     loop conversation
-        D->>A: binary mic PCM (80 ms chunks)
+        D->>A: binary mic PCM (64 ms chunks)
         D->>A: KeepAlive (during silence)
         A-->>D: UserStartedSpeaking
         A-->>D: ConversationText {role: user}
@@ -520,7 +520,7 @@ sequenceDiagram
     S->>C: capture ungated
 
     loop while ready
-        C->>U: enqueue 80 ms frame, never blocks
+        C->>U: enqueue 64 ms frame, never blocks
         U->>W: send_bin, holds the client lock
         W-->>C: agent PCM → playback, mic stays open (cancelled)
     end
@@ -551,7 +551,7 @@ expensive way.
   makes "no send is in flight" something `dg_agent_stop()` can assert before it
   touches the client, and it is what keeps a congested uplink from stalling the
   task that owns the microphone. Overflow drops the newest frame — `updrop` in the
-  telemetry line — because 80 ms of stale speech is worth less than latency.
+  telemetry line — because a frame of stale speech is worth less than latency.
 - **No CLOSE frame is sent.** `esp_websocket_client_close()` takes a timeout and
   forwards `portMAX_DELAY` to the frame send, so on a socket that cannot accept a
   write it never returns — and it runs *before* the stop it precedes. That hung

@@ -10,6 +10,12 @@ learn and are worth keeping written down.
   server ignores everything sent before it answers `SettingsApplied`, so the
   client tracks `READY` separately from `CONNECTED`.
 - **Audio is raw binary frames**, both directions. No JSON envelope, no base64.
+- **The uplink takes PCM or G.711, nothing else.** As of 2026-12-01, `Settings`
+  accepts `audio.input.encoding` `linear16`, `linear32`, `mulaw` and `alaw`, and
+  answers `opus`, `ogg-opus`, `flac` and `amr-wb` with
+  `UNPARSABLE_CLIENT_MESSAGE`. `host/agent_probe.py opus` re-runs that check.
+  `mulaw` halves the uplink and is `CONFIG_AUDIO_UPLINK_MULAW`, off by default:
+  on this board it costs recognition (see its help).
 - **`KeepAlive` during silence.** Deepgram drops an Agent socket that has been
   quiet for ~10 s. `dg_agent.c` sends one every 5 s from its own task; once a
   microphone is streaming, the audio itself keeps the session open.
@@ -68,6 +74,13 @@ So the trade is not "one lost 32 ms chunk vs. a 2 s stall". It is "one lost chun
 vs. the entire conversation". If capture stalls ever do become a real problem,
 the fix is to move the send off the capture task onto its own queue and sender —
 not to shorten the timeout.
+
+That move has since been made, for a different reason: a send wedged on a
+congested socket held the client lock, and a stop issued then never returned.
+The `dg_uplink` task now owns every audio send behind a four-frame queue, and a
+full queue drops the newest frame (`updrop` on the TLM line). The frames are
+64 ms now, 15.6 a second, because the echo canceller works in 512-sample
+chunks; without it they are 80 ms, 12.5 a second.
 
 ### The other half: the TCP send buffer
 

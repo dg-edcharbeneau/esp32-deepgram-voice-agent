@@ -1191,6 +1191,12 @@ upstream only if the **post-AEC** peak clears `CONFIG_AEC_UPLINK_VAD_PEAK`
 reaches the threshold; somebody talking over the agent reaches 533-1607. Outside
 playback the uplink is continuous and unchanged.
 
+> **Corrected later.** The default has been 200 since the gain came down to
+> 18 dB (2026-10-22). And 5-40 counts holds only in the reply's quiet passages:
+> in loud ones residual echo crosses 400, so the uplink is open for about 86%
+> of a reply. The gate saves bandwidth; it does not tell echo from a voice. See
+> `CONFIG_AEC_UPLINK_VAD_PEAK`'s help.
+
 It must be measured on the **cancelled** signal. The raw lanes carry the agent's
 own voice at full strength and would hold the uplink open for the whole reply,
 which is the behaviour being removed.

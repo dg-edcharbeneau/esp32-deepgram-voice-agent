@@ -23,6 +23,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the P4's images next to the S3's, as `deepgram_agent-esp32p4-merged.bin`
   and `deepgram_agent-esp32p4.bin`; the S3's file names are unchanged. The P4
   image runs on chip revision v1.x only. See [docs/boards.md](docs/boards.md).
+- **Recordings can include the echo reference and the canceller's output**
+  (`CONFIG_AUDIO_RECORD_AEC`, on whenever `CONFIG_AUDIO_RECORD` is), and
+  `host/erle.py` reads them: echo cancellation per reply from energy, how often
+  residual echo reaches the uplink gate, and clipping. Recordings default to
+  30 s with it on. `host/voice_demo.py --questions FILE` speaks fixed lines to
+  the board and reports what it heard, the reply latency and any
+  self-interruption. `updrop` now also counts frames the WebSocket client
+  refused, which were dropped uncounted.
+- **`CONFIG_AUDIO_UPLINK_MULAW`, off by default**, sends the microphone as
+  G.711 mu-law: 16 kB/s instead of 32. The Agent API refuses Opus, so this is
+  the compressed uplink there is. On the S3 it kept the open uplink safe on
+  internal RAM (largest free block 14,848 B, against 1,792 with linear16), but
+  it costs recognition: near-end speech reaches the uplink quietly, and
+  replaying 18 recorded utterances both ways, mu-law turned 2 correct
+  transcripts wrong and fixed none. `host/agent_probe.py` gains `opus` and
+  `mulaw` modes, and `host/mulaw.sh` checks the encoder.
 
 ### Fixed
 
@@ -76,6 +92,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `host/orb_web.html` still held the thirteen old orb colours, so rebuilding
   `docs/orb.html` would have undone 0.11.0's palette. It now matches
   `main/orb_colors.c`.
+- **A canceller that fails to start no longer leaves the microphone open.**
+  Duplex is now decided at runtime: full duplex needs the canceller running
+  and the volume at or under `CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME`, and
+  otherwise capture is dropped during playback, as in a half-duplex build.
+  Before, a failed canceller left the agent's own voice going upstream
+  uncancelled while the prompt promised full duplex. Found by reading the
+  code, never seen on a board; `CONFIG_AEC_BENCH_FAIL` tests it. The prompt
+  now follows the same test on every connect, and a volume change that
+  crosses the ceiling reopens the session after the reply. The boot log says
+  `EVT duplex full|half (reason)`, and the TLM line gains `dx=`.
+- **The first words after a reply are heard better.** While the speaker is
+  silent, the raw microphone now goes upstream instead of the canceller's
+  output (`CONFIG_AEC_IDLE_PASSTHROUGH`, on by default). With no echo left to
+  cancel, the adapted canceller was damaging the user's next words: replaying
+  one recording into Flux, the raw microphone gave "Tell me three short
+  sentences about the ocean." and the canceller's output "How many three short
+  sentences about the ocean". The canceller still sees every block, and
+  playback is unchanged.
+- A recording that filled before its session ended printed mid-session; the
+  dump now waits for the session to end, as `audio_rec.h` always said.
 
 ### Changed
 
@@ -122,6 +158,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   speak X?". The agent answered the question as a question -- "Yes, I can
   speak Spanish." with no voice change -- and with the instruction every
   language switched in on the bench board.
+- **The audio docs describe what happens between the canceller and the
+  uplink**: the runtime duplex test, the convergence gate (the first second or
+  so of agent speech after a boot can't be interrupted by voice), the
+  passthrough and the uplink hold for tones, in
+  [docs/audio-path.md](docs/audio-path.md). Text that predated full duplex,
+  the 18 dB gain or the uplink task was corrected along the way, and the I2S
+  constraint is now stated as matching frame widths: xiaozhi-esp32 shows the
+  mode can differ.
 
 ## [0.11.0] - 2026-11-03
 

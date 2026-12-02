@@ -87,6 +87,7 @@ jobs:
       - name: Assembled system prompt
         run: |
           ./host/prompt.sh > /dev/null
+          ./host/prompt.sh --half > /dev/null
           ./host/prompt.sh --resumed > /dev/null
 
       # No tzdata dependency, unlike host/alarms.sh, so it can gate: a BOOT press
@@ -102,3 +103,8 @@ jobs:
       # mockup puts them, and the meridian and the text fade behave.
       - name: Orb clock geometry
         run: ./host/clock.sh
+      # The uplink's mu-law encoder: every 16-bit input decodes within half a
+      # step. Its byte-for-byte check against agent_probe.py skips here, as
+      # that needs websockets.
+      - name: Mu-law encoder
+        run: ./host/mulaw.sh

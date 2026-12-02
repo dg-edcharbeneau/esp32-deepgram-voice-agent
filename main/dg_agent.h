@@ -182,6 +182,10 @@ const char *dg_agent_request_id(int64_t *welcome_us);
  * That other count is dg_agent_transport_dropped() below. It used to be
  * unreachable, which made this the only one on the TLM line and the line
  * misleading -- a device shedding 7% of its audio at the socket read updrop=0.
+ *
+ * Also counted here: frames the uplink task offered that never reached the
+ * transport, because send_bin returned -1 (a client-lock timeout, or the
+ * connection already gone). Those used to be discarded uncounted.
  */
 uint32_t dg_agent_audio_dropped(void);
 

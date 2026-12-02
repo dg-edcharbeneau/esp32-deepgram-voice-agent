@@ -38,11 +38,12 @@ static const char *TAG = "audio_io";
 /*
  * 32, and it is not about audio quality.
  *
- * The ES7210 emits a 4x16-bit TDM frame -- 64 bits -- and the S3's I2S RX cannot
- * be put in TDM mode independently, because RX and TX share BCLK/WS in full
- * duplex and must be configured identically. Reading the same 64 bits as
- * 2 channels x 32 bits gets the whole frame through standard I2S, one 32-bit
- * word carrying two 16-bit lanes.
+ * The ES7210 emits a 4x16-bit TDM frame -- 64 bits -- and RX and TX share
+ * BCLK/WS in full duplex, so playback's frame must be 64 bits too. Reading the
+ * same 64 bits as 2 channels x 32 bits gets the whole frame through standard
+ * I2S, one 32-bit word carrying two 16-bit lanes, with playback in matching
+ * 32-bit slots. It is the width that must match, not the mode: see the note in
+ * audio_codecs.c.
  *
  * es7210_set_fs() is written for exactly this: in TDM mode with channel <= 2 and
  * channel_mask == 0 it halves the requested width, so asking for 32 programs
@@ -265,6 +266,18 @@ static volatile uint32_t s_vad_suppressed; /* blocks dropped, for telemetry */
 #define AEC_WARMUP_BLOCKS 16
 #define AEC_WARMUP_REF_PEAK 500
 static uint32_t s_aec_warm;
+
+#if CONFIG_AEC_IDLE_PASSTHROUGH
+/*
+ * CONFIG_AEC_IDLE_PASSTHROUGH: how quiet the reference lane must be, and for how
+ * long, before the raw microphone goes downstream. The lane idles at 2-3 counts
+ * and reads hundreds to thousands under the agent's voice on both boards, so 50
+ * sits well clear of each. Three blocks is 192 ms, on top of PLAYBACK_TAIL_MS.
+ */
+#define AEC_IDLE_REF_PEAK   50
+#define AEC_IDLE_REF_BLOCKS 3
+static uint32_t s_ref_quiet;   /* capture task only */
+#endif
 
 static aec_handle_t *s_aec;
 static int16_t *s_aec_ref;   /* lane 0, the echo reference */
@@ -1042,6 +1055,57 @@ static void playback_task(void *arg)
     }
 }
 
+/* ---------------- duplex ---------------- */
+
+/* Written once by dg_agent_init(), read by audio_io_set_volume_live(). */
+static audio_io_duplex_cb_t s_duplex_cb;
+
+bool audio_io_canceller_running(void)
+{
+#if CONFIG_AEC_ENABLE
+    /* Set once in audio_io_init(), before any task that reads them starts, and
+     * never changed after -- so a plain read is safe from any task. */
+    return s_aec != NULL && s_aec_ref != NULL && s_aec_out != NULL;
+#else
+    return false;
+#endif
+}
+
+bool audio_io_full_duplex(void)
+{
+    /* #if, not a C expression: a Kconfig bool that is off is UNDEFINED, which
+     * only #if reads as 0 -- the trap AEC_GATE_DESC documents. */
+#if CONFIG_AEC_ENABLE && !CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS
+    return audio_io_canceller_running() &&
+           s_volume <= CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME;
+#else
+    return false;
+#endif
+}
+
+/* Why audio_io_full_duplex() says what it says, for the EVT duplex lines. */
+static const char *duplex_reason(void)
+{
+#if !CONFIG_AEC_ENABLE
+    return "canceller compiled out";
+#elif CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS
+    return "CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS";
+#else
+    if (!audio_io_canceller_running()) {
+        return "canceller not running";
+    }
+    if (s_volume > CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME) {
+        return "volume above CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME";
+    }
+    return "canceller running";
+#endif
+}
+
+void audio_io_set_duplex_callback(audio_io_duplex_cb_t cb)
+{
+    s_duplex_cb = cb;
+}
+
 /* ---------------- capture ---------------- */
 
 static void capture_task(void *arg)
@@ -1306,17 +1370,58 @@ static void capture_task(void *arg)
                  off += (size_t)s_aec_chunk) {
                 aec_process(s_aec, mono + off, s_aec_ref + off, s_aec_out + off);
             }
-            memcpy(mono, s_aec_out, CAPTURE_FRAMES * sizeof(int16_t));
+            /* Debug recording (CONFIG_AUDIO_RECORD_AEC): the reference and the
+             * canceller's own output -- not whichever of it and the raw
+             * microphone goes downstream -- so an ERLE stays measurable. */
+            audio_rec_aec(s_aec_ref, s_aec_out);
+
+#if CONFIG_AEC_IDLE_PASSTHROUGH
+            /*
+             * RAW MICROPHONE WHILE THE SPEAKER IS SILENT.
+             *
+             * The canceller only helps while the speaker plays, and it is not
+             * harmless when it does not. Measured on the S3 on 2026-11-30: a
+             * question asked about 2 s after a reply, with no echo left to
+             * cancel, replayed to Flux as "How many days are there in Aleutia?"
+             * from the raw microphone and "Holidays are there in Alethia." from
+             * the canceller's output, in two runs out of two.
+             *
+             * So once nothing has played for PLAYBACK_TAIL_MS AND the reference
+             * lane itself has been quiet for AEC_IDLE_REF_BLOCKS, the raw
+             * downmix stays in `mono`. The reference test is not redundant: the
+             * Echo game's tones and anything else that bypasses the playback
+             * ring still drive the speaker, and the reference sees all of it.
+             * The canceller has already processed this block above, so it stays
+             * converged for the next reply. During playback nothing changes.
+             */
+            if (peak_ref < AEC_IDLE_REF_PEAK) {
+                if (s_ref_quiet < AEC_IDLE_REF_BLOCKS) {
+                    s_ref_quiet++;
+                }
+            } else {
+                s_ref_quiet = 0;
+            }
+            const bool passthrough = s_ref_quiet >= AEC_IDLE_REF_BLOCKS &&
+                                     !audio_io_playback_active();
+#else
+            const bool passthrough = false;
+#endif
+            if (!passthrough) {
+                memcpy(mono, s_aec_out, CAPTURE_FRAMES * sizeof(int16_t));
+            }
 
             /* POST-AEC, and that is the point of computing it here rather than in
              * the loop above. The previous attempt reported "mic peak 28-34
              * against 25,102 uncancelled" as evidence the canceller worked; that
              * line was computed in the downmix loop, upstream of aec_process(),
-             * and had always been showing the uncancelled microphone. */
+             * and had always been showing the uncancelled microphone. Read from
+             * s_aec_out, not `mono`, so out= stays the canceller's output even
+             * while the raw microphone is going downstream. */
 #if CONFIG_MIC_LEVEL_LOG
             if (want_level_log) {
                 for (size_t i = 0; i < CAPTURE_FRAMES; i++) {
-                    int32_t a = (mono[i] < 0) ? -(int32_t)mono[i] : (int32_t)mono[i];
+                    int32_t a = (s_aec_out[i] < 0) ? -(int32_t)s_aec_out[i]
+                                                   : (int32_t)s_aec_out[i];
                     if (a > peak_post) peak_post = a;
                 }
             }
@@ -1361,12 +1466,17 @@ static void capture_task(void *arg)
          * and the agent starts answering itself. Dropping capture while it
          * speaks is the crude fix; it also disables barge-in, which is the trade.
          *
-         * THE FLAG ONLY EXISTS WHEN THE CANCELLER DOES. With CONFIG_AEC_ENABLE
-         * off this is unconditional, as it has been since the previous attempt
-         * was abandoned, and CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS is not offered:
-         * an uncancelled open microphone during playback is the
-         * self-conversation, not barge-in. See the Kconfig help for the volume
-         * the experiment has to be run at.
+         * ONE RUNTIME TEST DECIDES IT, FOR EVERY BUILD: audio_io_full_duplex().
+         * It is false with CONFIG_AEC_ENABLE off, as it has been since the
+         * previous attempt was abandoned; false with
+         * CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS on; and false when the canceller
+         * failed to start, which a compile-time test could not see and which
+         * used to leave the microphone open and uncancelled during playback. An
+         * uncancelled open microphone during playback is the self-conversation,
+         * not barge-in, whatever the build intended. xiaozhi-esp32 decides the
+         * same way (realtime listening only while its canceller runs), and the
+         * prompt is chosen from the same function at every session start. See
+         * the Kconfig help for the volume the experiment has to be run at.
          *
          * The real answer is NOT server-side, whatever an earlier version of this
          * comment claimed. Deepgram's "Audio Preprocessing & Barge-In" guide has
@@ -1407,15 +1517,9 @@ static void capture_task(void *arg)
          * instead of tearing the socket down. Full duplex here costs dropped
          * frames, not the conversation.
          */
-#if !CONFIG_AEC_ENABLE || CONFIG_MIC_GATE_WHILE_AGENT_SPEAKS
-        if (audio_io_playback_active()) {
-            continue;
-        }
-#else
         /*
-         * A VOLUME CEILING THAT IS OFF BY DEFAULT -- the condition is never true
-         * at the default of 100, and this compiles to a compare the branch
-         * predictor will never take.
+         * The volume ceiling lives inside audio_io_full_duplex() too, and it is
+         * OFF BY DEFAULT: at CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME=100 it never binds.
          *
          * It exists because an archived table predicted this board's amplifier
          * going non-linear between 85 and 100 and ERLE collapsing with it.
@@ -1426,17 +1530,16 @@ static void capture_task(void *arg)
          *
          * Kept rather than deleted because the effect it guards against is real
          * amplifier physics that another unit may show. Lowering it costs
-         * barge-in above that volume WITHOUT telling the user -- the prompt is
-         * chosen at build time and will still say they can talk over the agent.
+         * barge-in above that volume, and the prompt now follows: a volume change
+         * that crosses it reopens the session with the matching duplex block
+         * (audio_io_set_volume_live() -> dg_agent.c's on_duplex_change()).
          *
          * Read live rather than latched at init, because audio_io_adjust_volume()
          * can move it mid-session and the ceiling has to move with it.
          */
-        if (audio_io_playback_active() &&
-            s_volume > CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME) {
+        if (audio_io_playback_active() && !audio_io_full_duplex()) {
             continue;
         }
-#endif
 
 #if CONFIG_AEC_UPLINK_VAD
         /*
@@ -1450,9 +1553,14 @@ static void capture_task(void *arg)
          *
          * So during playback, forward a block only if the POST-AEC signal has
          * real energy in it. `mono` is already the cancelled signal here, which
-         * is the whole reason this can work: residual echo is a few tens of
-         * counts while somebody talking over the agent is an order of magnitude
-         * above that, so the test separates cleanly on a plain peak.
+         * is what makes the cut worth having: in the reply's quiet passages
+         * residual echo stays under 100 and nothing is sent.
+         *
+         * IT DOES NOT SEPARATE ECHO FROM A VOICE. Residual echo crosses 400 in
+         * loud passages, so at the default 200 the uplink is open for most of a
+         * reply (about 86% measured; see AEC_UPLINK_VAD_PEAK's help). That
+         * costs only bandwidth, and whether someone interrupted stays
+         * Deepgram's call.
          *
          * MEASURED ON THE CANCELLED SIGNAL, NOT THE MICROPHONE. Reading the raw
          * lanes here would see the agent's own voice at full strength and hold
@@ -1880,9 +1988,24 @@ int audio_io_set_volume_live(int requested)
         return s_volume;
     }
 
+    /*
+     * Every volume change lands here -- the agent's tools, the touch controls,
+     * the panel's speaker test -- so this is the one place a change that
+     * crosses CONFIG_AEC_FULL_DUPLEX_MAX_VOLUME can be seen. The microphone
+     * follows on its own; the prompt needs telling.
+     */
+    const bool was_full = audio_io_full_duplex();
     s_volume = level;
     s_volume_dirty = true;
     ESP_LOGI(TAG, "volume %d", level);
+    const bool full = audio_io_full_duplex();
+    if (full != was_full) {
+        ESP_LOGI(TAG, "EVT duplex %s (%s)", full ? "full" : "half", duplex_reason());
+        const audio_io_duplex_cb_t cb = s_duplex_cb;
+        if (cb != NULL) {
+            cb(full);
+        }
+    }
     return level;
 }
 
@@ -2071,12 +2194,20 @@ esp_err_t audio_io_init(int sample_rate)
             .mode          = AEC_MODE_FD_LOW_COST,
             .nlp_level     = CONFIG_AEC_NLP_LEVEL,
         };
+#if CONFIG_AEC_BENCH_FAIL
+        /* Bench only, see the Kconfig help: take the refusal path on purpose. */
+        (void)acfg;
+        s_aec = NULL;
+        ESP_LOGW(TAG, "CONFIG_AEC_BENCH_FAIL: not creating the canceller");
+#else
         s_aec = aec_create_from_config(&acfg);
+#endif
         if (s_aec == NULL) {
             /* Not fatal: a device that still talks is better than one that does
-             * not boot. The log says the microphone is uncancelled, and
-             * capture_task's aec_on test is what keeps it from dereferencing
-             * this. */
+             * not boot. capture_task's aec_on test keeps it from dereferencing
+             * this, and audio_io_full_duplex() going false is what closes the
+             * microphone during playback -- before that, a failure here left it
+             * open and uncancelled while the prompt promised full duplex. */
             ESP_LOGE(TAG, "AEC create failed -- running WITHOUT cancellation");
         } else {
             s_aec_chunk = aec_get_chunksize(s_aec);
@@ -2104,6 +2235,12 @@ esp_err_t audio_io_init(int sample_rate)
         }
     }
 #endif
+
+    /* Once at boot, in every build: what capture_task and every session's
+     * prompt will follow, and why. A volume change that flips it logs again
+     * from audio_io_set_volume_live(). */
+    ESP_LOGI(TAG, "EVT duplex %s (%s)", audio_io_full_duplex() ? "full" : "half",
+             duplex_reason());
 
 #if CONFIG_MIC_NS_ENABLE
     {

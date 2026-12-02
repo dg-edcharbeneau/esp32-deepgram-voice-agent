@@ -5,6 +5,8 @@
     agent_probe.py matrix OUTDIR [lang ...]
     agent_probe.py catalog OUTDIR
     agent_probe.py bargein OUTDIR [lang ...]
+    agent_probe.py opus OUTDIR [questions.txt]
+    agent_probe.py mulaw OUTDIR [questions.txt]
 
 update-speak  Re-runs the docs/notes/updatespeak.md repro: one session in
               flux-haley-en, UpdateSpeak to flux-cliff-en, two more turns. Each
@@ -31,16 +33,35 @@ bargein       For each language, has the agent read a long passage and plays the
               after the question began -- the event the device's barge-in path
               depends on.
 
+opus          Checks an Opus uplink: raw Opus, 16 kHz mono, 60 ms frames, one
+              packet per binary message, with Settings audio.input.encoding
+              "opus". Each line of the questions file (default
+              questions/baseline.txt) goes up once as linear16 and once as
+              Opus, and what Flux heard is compared; then the barge-in test
+              runs both ways. macOS's afconvert does the encoding, so nothing
+              needs installing. Writes OUTDIR/opus.tsv.
+              AS OF 2026-12-01 THE AGENT API REFUSES IT: Settings with "opus"
+              or "ogg-opus" get UNPARSABLE_CLIENT_MESSAGE (so do "flac" and
+              "amr-wb"; "linear16", "linear32", "mulaw" and "alaw" are
+              accepted). Kept so the check is one command if that changes.
+
+mulaw         The same comparison with G.711 mu-law at 16 kHz, the uplink
+              CONFIG_AUDIO_UPLINK_MULAW sends: 8 bits a sample, half of
+              linear16's 32 kB/s. Writes OUTDIR/mulaw.tsv.
+
 The audio format matches the device (linear16, 16 kHz, container none), so an
 answer here is an answer for the firmware. The key comes from DEEPGRAM_API_KEY
 and is never printed.
 """
 import array
 import asyncio
+import collections
 import json
 import math
 import os
 import re
+import struct
+import subprocess
 import sys
 import time
 import urllib.error
@@ -111,7 +132,7 @@ def language_line(lang):
     return line
 
 
-def settings(listen_lang, speak_model, prompt=PROMPT, greeting=None):
+def settings(listen_lang, speak_model, prompt=PROMPT, greeting=None, encoding="linear16"):
     agent = {
         "listen": listen_block(listen_lang),
         "think": dict(THINK, prompt=prompt),
@@ -122,7 +143,7 @@ def settings(listen_lang, speak_model, prompt=PROMPT, greeting=None):
     return {
         "type": "Settings",
         "audio": {
-            "input": {"encoding": "linear16", "sample_rate": RATE},
+            "input": {"encoding": encoding, "sample_rate": RATE},
             "output": {"encoding": "linear16", "sample_rate": RATE, "container": "none"},
         },
         "agent": agent,
@@ -235,10 +256,54 @@ class Session:
         return bytes(self.audio[mark:]), m
 
 
-async def open_session(cfg):
+def ulaw(s):
+    """G.711 mu-law: one 16-bit sample to one byte (bias 0x84, clip 32635)."""
+    sign = 0x80 if s < 0 else 0
+    s = min(-s if s < 0 else s, 32635) + 0x84
+    exp, mask = 7, 0x4000
+    while exp > 0 and not s & mask:
+        exp -= 1
+        mask >>= 1
+    return ~(sign | (exp << 4) | ((s >> (exp + 3)) & 0x0F)) & 0xFF
+
+
+def to_ulaw(pcm):
+    a = array.array("h")
+    a.frombytes(pcm)
+    return bytes(ulaw(x) for x in a)
+
+
+class MulawSession(Session):
+    """A Session whose uplink is mu-law: 80 ms is 1,280 bytes, silence 0xFF."""
+
+    CHUNK = RATE * 80 // 1000
+
+    async def pump(self):
+        try:
+            while True:
+                if self.uplink:
+                    chunk = bytes(self.uplink[:self.CHUNK])
+                    del self.uplink[:self.CHUNK]
+                    chunk = chunk.ljust(self.CHUNK, b"\xff")
+                else:
+                    chunk = b"\xff" * self.CHUNK
+                await self.ws.send(chunk)
+                await asyncio.sleep(0.08)
+        except websockets.ConnectionClosed:
+            pass
+
+
+# Session class and PCM-to-wire conversion for each uplink encoding.
+ENCODERS = {
+    "linear16": (Session, lambda pcm: pcm),
+    "mulaw": (MulawSession, to_ulaw),
+}
+
+
+async def open_session(cfg, cls=Session):
     ws = await websockets.connect(AGENT_URL, additional_headers={"Authorization": f"Token {key()}"},
                                   max_size=None)
-    s = Session(ws)
+    s = cls(ws)
     tasks = [asyncio.create_task(s.recv_loop())]
     m = await s.wait({"Welcome"}, 10)
     await s.send(cfg)
@@ -332,11 +397,13 @@ async def update_speak(outdir, lang=None):
 
 # ---------------------------------------------------------------------- matrix
 
-async def probe(listen_lang, speak_model, question_pcm):
+async def probe(listen_lang, speak_model, question_pcm, encoding="linear16"):
     """One session: play the question, collect what comes back."""
     row = {"settings": "", "user": "", "agent": "", "audio": 0, "errors": ""}
+    cls, wire = ENCODERS[encoding]
     try:
-        s, ws, tasks, applied = await open_session(settings(listen_lang, speak_model))
+        s, ws, tasks, applied = await open_session(
+            settings(listen_lang, speak_model, encoding=encoding), cls=cls)
     except Exception as e:  # handshake refusals land here
         row["settings"] = f"connect failed: {e}"
         return row
@@ -346,7 +413,7 @@ async def probe(listen_lang, speak_model, question_pcm):
             return row
         # Half a second of silence first: playing the instant the session is
         # live clipped the first word in every language, the control included.
-        s.uplink += bytes(RATE) + question_pcm
+        s.uplink += wire(bytes(RATE) + question_pcm)
         mark = len(s.audio)
         await s.turn(timeout=25)
         row["audio"] = len(s.audio) - mark
@@ -404,8 +471,10 @@ PASSAGE = ("Here is a long story. Once upon a time, in a small village by the se
            "that nobody expected, and the whole village waited on the shore.")
 
 
-async def bargein_one(lang, voice, question):
-    s, ws, tasks, applied = await open_session(settings(lang, voice))
+async def bargein_one(lang, voice, question, encoding="linear16"):
+    cls, wire = ENCODERS[encoding]
+    s, ws, tasks, applied = await open_session(settings(lang, voice, encoding=encoding),
+                                               cls=cls)
     try:
         if applied is None or applied.get("type") != "SettingsApplied":
             return f"Settings: {describe(applied)}"
@@ -416,7 +485,7 @@ async def bargein_one(lang, voice, question):
             await asyncio.sleep(0.05)
         mark = len(s.events)
         t0 = time.monotonic()
-        s.uplink += question
+        s.uplink += wire(question)
         m = await s.wait({"UserStartedSpeaking"}, 8)
         dt = time.monotonic() - t0
         heard = ""
@@ -439,6 +508,213 @@ async def bargein(langs):
         q = synth(voice, question)
         model = listen_block(lang)["provider"]["model"]
         print(f"{lang}  {model}: {await bargein_one(lang, voice, q)}", flush=True)
+
+
+# ------------------------------------------------------------------------ opus
+
+# The uplink as the device would have sent it, had the API taken Opus: raw
+# Opus, 16 kHz mono, 60 ms frames (xiaozhi-esp32's size), one packet per binary
+# message. macOS's afconvert encodes; its Ogg writer refuses Opus, its CAF
+# writer does not, so read_caf_opus() takes the packets back out of CAF.
+OPUS_FRAMES = 960          # samples per packet: 60 ms at 16 kHz
+OPUS_BITRATE = 24000
+# Frame length in ms by TOC config (RFC 6716 3.1): SILK, hybrid, CELT.
+OPUS_FRAME_MS = ([10, 20, 40, 60] * 3) + [10, 20, 10, 20] + ([2.5, 5, 10, 20] * 4)
+
+
+def read_caf_opus(path):
+    """The Opus packets in a CAF file, using its packet table."""
+    d = open(path, "rb").read()
+    assert d[:4] == b"caff", f"{path} is not CAF"
+    pos, sizes, data = 8, [], b""
+    while pos + 12 <= len(d):
+        ctype = d[pos:pos + 4]
+        csize = struct.unpack(">q", d[pos + 4:pos + 12])[0]
+        body = d[pos + 12:] if csize < 0 else d[pos + 12:pos + 12 + csize]
+        if ctype == b"pakt":
+            n = struct.unpack(">q", body[:8])[0]
+            i = 24
+            for _ in range(n):
+                v = 0
+                while True:            # sizes are 7-bit groups, high bit = more
+                    b = body[i]
+                    i += 1
+                    v = (v << 7) | (b & 0x7F)
+                    if not b & 0x80:
+                        break
+                sizes.append(v)
+        elif ctype == b"data":
+            data = body[4:]            # past mEditCount
+        if csize < 0:
+            break
+        pos += 12 + csize
+    packets, off = [], 0
+    for s in sizes:
+        packets.append(data[off:off + s])
+        off += s
+    return packets
+
+
+def opus_packet_ms(p):
+    toc = p[0]
+    frames = {0: 1, 1: 2, 2: 2, 3: (p[1] & 0x3F) if len(p) > 1 else 1}[toc & 3]
+    return OPUS_FRAME_MS[toc >> 3] * frames
+
+
+def opus_encode(pcm, outdir, name):
+    wav, caf = os.path.join(outdir, f"{name}.wav"), os.path.join(outdir, f"{name}.caf")
+    write_wav(wav, pcm)
+    subprocess.run(["afconvert", "-f", "caff", "-d", f"opus#{OPUS_FRAMES}",
+                    "-b", str(OPUS_BITRATE), wav, caf], check=True, capture_output=True)
+    return read_caf_opus(caf)
+
+
+class OpusSession(Session):
+    """A Session whose pump sends one Opus packet per message at real-time
+    pace, and encoded silence when nothing is queued."""
+
+    silence = []
+
+    def __init__(self, ws):
+        super().__init__(ws)
+        self.packets = collections.deque()
+        self.sent = 0
+
+    async def pump(self):
+        i = 0
+        try:
+            while True:
+                if self.packets:
+                    p = self.packets.popleft()
+                else:
+                    p = self.silence[i % len(self.silence)]
+                    i += 1
+                await self.ws.send(p)
+                self.sent += len(p)
+                await asyncio.sleep(opus_packet_ms(p) / 1000)
+        except websockets.ConnectionClosed:
+            pass
+
+
+async def opus_probe(packets):
+    """probe(), with the question going up as Opus packets."""
+    row = {"settings": "", "user": "", "agent": "", "audio": 0, "errors": "", "rate": 0.0}
+    try:
+        s, ws, tasks, applied = await open_session(
+            settings("en", "flux-kit-en", encoding="opus"), cls=OpusSession)
+    except Exception as e:
+        row["settings"] = f"connect failed: {e}"
+        return row
+    row["settings"] = describe(applied)
+    t0 = time.monotonic()
+    try:
+        if applied is None or applied.get("type") != "SettingsApplied":
+            return row
+        s.packets.extend(packets)
+        mark = len(s.audio)
+        await s.turn(timeout=25)
+        row["audio"] = len(s.audio) - mark
+    finally:
+        row["rate"] = s.sent / max(time.monotonic() - t0, 1e-3)
+        await close_session(ws, tasks)
+    for m in s.events:
+        t = m.get("type")
+        if t == "ConversationText":
+            row[m.get("role") == "user" and "user" or "agent"] += m.get("content", "")
+        elif t in ("Error", "Warning"):
+            row["errors"] += describe(m) + "; "
+    return row
+
+
+async def opus_bargein_one(packets):
+    """bargein_one(), with the uplink and the question as Opus."""
+    s, ws, tasks, applied = await open_session(
+        settings("en", "flux-hannah-en", encoding="opus"), cls=OpusSession)
+    try:
+        if applied is None or applied.get("type") != "SettingsApplied":
+            return f"Settings: {describe(applied)}"
+        await s.send({"type": "InjectAgentMessage", "message": PASSAGE})
+        end = time.monotonic() + 15
+        while len(s.audio) < RATE * 2 * 2 and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        mark = len(s.events)
+        t0 = time.monotonic()
+        s.packets.extend(packets)
+        m = await s.wait({"UserStartedSpeaking"}, 8)
+        dt = time.monotonic() - t0
+        await asyncio.sleep(6)
+        heard = ""
+        for e in s.events[mark:]:
+            if e.get("type") == "ConversationText" and e.get("role") == "user":
+                heard = e.get("content", "")
+        if m is not None and m.get("type") == "UserStartedSpeaking":
+            return f"UserStartedSpeaking +{dt:.2f}s  heard={heard!r}"
+        return f"no UserStartedSpeaking ({describe(m)})  heard={heard!r}"
+    finally:
+        await close_session(ws, tasks)
+
+
+async def opus(outdir, questions):
+    lines = [l.strip() for l in open(questions, encoding="utf-8")
+             if l.strip() and not l.lstrip().startswith("#")]
+    OpusSession.silence = opus_encode(bytes(RATE * 2 * 2), outdir, "silence")
+    rows = []
+    for n, line in enumerate(lines, 1):
+        q = synth("flux-kit-en", line)
+        lin = await probe("en", "flux-kit-en", q)
+        # The half second of silence probe() puts first, so both see the same.
+        op = await opus_probe(opus_encode(bytes(RATE) + q, outdir, f"q{n}"))
+        rows.append((line, lin, op))
+        print(f"\n{line}\n  linear16  {lin['settings']:<15} heard={lin['user']!r}"
+              f"{'  ' + lin['errors'] if lin['errors'] else ''}\n"
+              f"  opus      {op['settings']:<15} heard={op['user']!r}  "
+              f"uplink {op['rate'] / 1000:.1f} kB/s"
+              f"{'  ' + op['errors'] if op['errors'] else ''}", flush=True)
+
+    q = synth("flux-kit-en", "What is the capital of France?")
+    print(f"\nbarge-in, linear16: {await bargein_one('en', 'flux-hannah-en', q)}", flush=True)
+    print(f"barge-in, opus:     {await opus_bargein_one(opus_encode(q, outdir, 'bargein'))}",
+          flush=True)
+
+    path = os.path.join(outdir, "opus.tsv")
+    with open(path, "w") as f:
+        f.write("line\tlinear16_settings\tlinear16_heard\topus_settings\topus_heard\t"
+                "opus_uplink_Bps\terrors\n")
+        for line, lin, op in rows:
+            f.write("\t".join([line, lin["settings"], lin["user"], op["settings"], op["user"],
+                               f"{op['rate']:.0f}", lin["errors"] + op["errors"]]) + "\n")
+    print(f"wrote {path}")
+
+
+# ----------------------------------------------------------------------- mulaw
+
+async def mulaw(outdir, questions):
+    lines = [l.strip() for l in open(questions, encoding="utf-8")
+             if l.strip() and not l.lstrip().startswith("#")]
+    rows = []
+    for line in lines:
+        q = synth("flux-kit-en", line)
+        lin = await probe("en", "flux-kit-en", q)
+        mu = await probe("en", "flux-kit-en", q, encoding="mulaw")
+        rows.append((line, lin, mu))
+        same = mu["user"].strip() == lin["user"].strip()
+        print(f"{'same' if same else 'DIFF'}  {line}\n"
+              f"      linear16  {lin['settings']:<15} heard={lin['user']!r}\n"
+              f"      mulaw     {mu['settings']:<15} heard={mu['user']!r}"
+              f"{'  ' + mu['errors'] if mu['errors'] else ''}", flush=True)
+
+    q = synth("flux-kit-en", "What is the capital of France?")
+    print(f"\nbarge-in, linear16: {await bargein_one('en', 'flux-hannah-en', q)}", flush=True)
+    print(f"barge-in, mulaw:    "
+          f"{await bargein_one('en', 'flux-hannah-en', q, encoding='mulaw')}", flush=True)
+
+    path = os.path.join(outdir, "mulaw.tsv")
+    with open(path, "w") as f:
+        f.write("line\tlinear16_heard\tmulaw_settings\tmulaw_heard\terrors\n")
+        for line, lin, mu in rows:
+            f.write("\t".join([line, lin["user"], mu["settings"], mu["user"],
+                               lin["errors"] + mu["errors"]]) + "\n")
+    print(f"wrote {path}")
 
 
 # --------------------------------------------------------------------- catalog
@@ -477,6 +753,11 @@ def main():
         asyncio.run(bargein(sys.argv[3:] or list(LANGS)))
     elif mode == "catalog":
         sys.exit(catalog(outdir))
+    elif mode in ("opus", "mulaw"):
+        default = os.path.join(os.path.dirname(os.path.abspath(__file__)), "questions",
+                               "baseline.txt")
+        run = opus if mode == "opus" else mulaw
+        asyncio.run(run(outdir, sys.argv[3] if len(sys.argv) > 3 else default))
     else:
         sys.exit(__doc__)
 
