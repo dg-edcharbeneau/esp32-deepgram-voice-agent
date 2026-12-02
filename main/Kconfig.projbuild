@@ -105,6 +105,32 @@ menu "Deepgram Agent Device"
             How long silence may run before a turn is force-ended. 0 omits the
             field and uses the server default.
 
+    config AUDIO_UPLINK_MULAW
+        bool "Send the microphone to Deepgram as 8-bit mu-law"
+        default n
+        help
+            Halves the uplink: G.711 mu-law at 16 kHz is 16 kB/s, against
+            32 kB/s of linear16. Settings asks for input encoding "mulaw", and
+            each capture block is encoded straight into the uplink queue, one
+            byte a sample (main/mulaw.h). The agent's replies still arrive as
+            linear16, and the recorder's "sent" lane still holds the PCM from
+            before the encoding.
+
+            The Voice Agent API takes no other compressed input: its Settings
+            refuse opus, ogg-opus, flac and amr-wb (checked 2026-12-01 with
+            host/agent_probe.py opus). Its mulaw mode had Flux hear six clean
+            questions word for word, as with linear16.
+
+            Off because it costs recognition on this board. Measured
+            2026-12-01 at volume 70, mic 18 dB: it made the gate-off uplink
+            safe (largest free internal block 14,848 B at its lowest, against
+            1,792 B with linear16; 5 uplink drops against 83). But near-end
+            speech reaches the uplink at only -38 to -34 dBFS peaks: 90% of
+            its samples land in mu-law's lowest segment, in steps of 8 counts
+            against an RMS near 90. Replaying 18 recorded utterances to Flux
+            both ways changed 6 transcripts: 2 right to wrong, none wrong to
+            right.
+
     config AUDIO_RECORD
         bool "Record each session's microphone audio for debugging"
         depends on AEC_ENABLE

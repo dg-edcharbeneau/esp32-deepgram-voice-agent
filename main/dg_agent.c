@@ -27,6 +27,7 @@
 #include "dg_agent.h"
 #include "faces.h"
 #include "history_store.h"
+#include "mulaw.h"
 #include "orb_colors.h"
 #include "net_probe.h"
 #include "wifi_wedge.h"
@@ -133,9 +134,20 @@ static volatile bool s_suppress_state;
  * makes one layer down: drop a frame, never a session.
  */
 #define AUDIO_QUEUE_FRAMES 4
-/* From audio_io.h, not a literal repeated here: the queue is sized in whole
- * capture chunks, so the two must agree by construction. */
+/*
+ * From audio_io.h, not a literal repeated here: the queue is sized in whole
+ * capture chunks, so the two must agree by construction.
+ *
+ * Sized for what the wire carries, so mu-law keeps the same four frames of time
+ * in half the bytes rather than doubling the backlog a stall can build.
+ */
+#if CONFIG_AUDIO_UPLINK_MULAW
+#define UPLINK_ENCODING    "mulaw"
+#define AUDIO_FRAME_BYTES  AUDIO_IO_CAPTURE_FRAMES      /* one byte a sample */
+#else
+#define UPLINK_ENCODING    DG_AUDIO_ENCODING
 #define AUDIO_FRAME_BYTES  AUDIO_IO_CAPTURE_BYTES
+#endif
 #define AUDIO_QUEUE_BYTES  (AUDIO_QUEUE_FRAMES * (AUDIO_FRAME_BYTES + 16))
 
 /* PSRAM: it is 10 kB that nothing touches from an ISR, and internal RAM is what
@@ -2555,7 +2567,7 @@ static esp_err_t send_settings(void)
 
     cJSON *audio = cJSON_AddObjectToObject(root, "audio");
     cJSON *input = cJSON_AddObjectToObject(audio, "input");
-    cJSON_AddStringToObject(input, "encoding", DG_AUDIO_ENCODING);
+    cJSON_AddStringToObject(input, "encoding", UPLINK_ENCODING);
     cJSON_AddNumberToObject(input, "sample_rate", DG_AUDIO_SAMPLE_RATE);
     cJSON *output = cJSON_AddObjectToObject(audio, "output");
     cJSON_AddStringToObject(output, "encoding", DG_AUDIO_ENCODING);
@@ -3112,7 +3124,10 @@ static void handle_json(const char *json, int len)
         static uint32_t sessions;
         /* Numbered: the greeting is spoken once per session, so a greeting you
          * did not ask for always has a new number in front of it. */
-        ESP_LOGI(TAG, "SettingsApplied -- session #%" PRIu32 " is live", ++sessions);
+        /* The uplink's encoding too: this is the line that proves the server
+         * took it, which matters while mu-law is on trial. */
+        ESP_LOGI(TAG, "SettingsApplied -- session #%" PRIu32 " is live, uplink " UPLINK_ENCODING,
+                 ++sessions);
         /* The session this records turns for is now the one that was told
          * nothing. Anything said before here belonged to the conversation the
          * user asked to forget. */
@@ -4091,12 +4106,25 @@ esp_err_t dg_agent_send_audio(const void *pcm, size_t len)
      * -- and, more importantly, means this task never holds the client lock that
      * dg_agent_stop() needs.
      */
+#if CONFIG_AUDIO_UPLINK_MULAW
+    /* Encoded straight into the queue's slot: no buffer of its own to take
+     * from internal RAM, and nothing copied twice. */
+    const size_t n = len / sizeof(int16_t);
+    void *slot = NULL;
+    if (xRingbufferSendAcquire(s_audio_rb, &slot, n, 0) != pdTRUE) {
+        s_audio_dropped++;
+        return ESP_ERR_TIMEOUT;
+    }
+    mulaw_encode(slot, pcm, n);
+    xRingbufferSendComplete(s_audio_rb, slot);
+#else
     if (xRingbufferSend(s_audio_rb, pcm, len, 0) != pdTRUE) {
         /* Counted rather than logged: at 12.5 frames/s a log line per drop is
          * its own denial of service, and the count rides the TLM line. */
         s_audio_dropped++;
         return ESP_ERR_TIMEOUT;
     }
+#endif
     return ESP_OK;
 }
 
