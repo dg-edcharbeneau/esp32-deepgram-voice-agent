@@ -104,7 +104,7 @@
                         client_key);
      if (len <= 0 || len >= WS_BUFFER_SIZE) {
          ESP_LOGE(TAG, "Error in request generation, desired request len: %d, buffer size: %d", len, WS_BUFFER_SIZE);
-@@ -380,9 +449,90 @@
+@@ -380,9 +449,92 @@
      char ws_header[MAX_WEBSOCKET_HEADER_SIZE];
      char *mask;
      int header_len = 0, i;
@@ -132,11 +132,13 @@
 +     * each one, which is what identified the blocking write.
 +     *
 +     * For a realtime microphone stream the right answer to a full queue is to DROP
-+     * THE FRAME: 80 ms of audio is recoverable, a session is not.
++     * THE FRAME: one capture block of audio (64 ms with the canceller on) is
++     * recoverable, a session is not.
 +     *
 +     * TWO DEADLINES, and the split is the load-bearing part. The POLL runs on a
 +     * short leash so a congested socket costs one frame and WS_AUDIO_POLL_MS of
-+     * the priority-7 capture task rather than the caller's full deadline. The
++     * dg_agent's priority-5 uplink task (the capture task, when this was written)
++     * rather than the caller's full deadline. The
 +     * WRITES below keep the caller's timeout_ms in full, because once the header
 +     * is on the wire the frame is committed -- a timeout there tears a frame in
 +     * half and MUST stay fatal. Shortening both instead was tried and produced
@@ -148,9 +150,9 @@
 +     *     returned, still fatal -- a dead socket must stay fatal.
 +     *   - Only a self-contained BINARY frame: FIN set and opcode BINARY, never
 +     *     CONT. Dropping one fragment of a fragmented message would leave the peer
-+     *     holding half a message. Audio fits in one frame here (2,560 B against
-+     *     dg_agent's 4,096 B buffer_size), so this covers every audio message and
-+     *     none of the fragments of a large one.
++     *     holding half a message. Audio fits in one frame here (2,560 B at
++     *     most, against dg_agent's 4,096 B buffer_size), so this covers every
++     *     audio message and none of the fragments of a large one.
 +     *   - Only binary. Every TEXT frame is control traffic -- Settings, KeepAlive,
 +     *     UpdateSpeak -- and silently dropping Settings would hang the session with
 +     *     no symptom at all.
@@ -183,7 +185,7 @@
 +             * without a second load. See s_local_dropped_frames. */
 +            const uint32_t dropped =
 +                __atomic_add_fetch(&s_local_dropped_frames, 1, __ATOMIC_RELAXED);
-+            /* First of a burst, then sparsely -- at 12.5 frames/s a line per drop
++            /* First of a burst, then sparsely -- at 15.6 frames/s a line per drop
 +             * would bury the log that diagnoses the burst. The full count also
 +             * rides the TLM line as txdrop=, which is the signal to read: this
 +             * log says a burst happened, that number says how much was lost. */
